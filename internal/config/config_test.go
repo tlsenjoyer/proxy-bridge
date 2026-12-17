@@ -187,6 +187,34 @@ slots:
 		t.Fatalf("expected positive default intervals, got sub=%v bridge=%v country=%v",
 			cfg.Subscription.RefreshInterval, cfg.BridgeCheck.Interval, cfg.CountryCheck.Interval)
 	}
+	if cfg.BridgeCheck.URL != config.DefaultBridgeCheckURL {
+		t.Fatalf("BridgeCheck.URL = %q, want default %q", cfg.BridgeCheck.URL, config.DefaultBridgeCheckURL)
+	}
+
+	customBridgeCheckYAML := `
+subscription:
+  url: "https://sub.example.com/tok"
+bridges:
+  - "bridge-a"
+bridge_check:
+  url: "http://127.0.0.1:18080/health"
+  interval: "2s"
+slots:
+  - name: "slot-1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`
+	customCfg, err := config.Parse([]byte(customBridgeCheckYAML))
+	if err != nil {
+		t.Fatalf("Parse custom bridge_check failed: %v", err)
+	}
+	if customCfg.BridgeCheck.URL != "http://127.0.0.1:18080/health" {
+		t.Fatalf("BridgeCheck.URL = %q, want custom URL", customCfg.BridgeCheck.URL)
+	}
+	if customCfg.BridgeCheck.Interval.Seconds() != 2 {
+		t.Fatalf("BridgeCheck.Interval = %v, want 2s", customCfg.BridgeCheck.Interval)
+	}
 
 	invalidCases := []struct {
 		name      string
@@ -271,6 +299,62 @@ slots:
     country: "US"
 `,
 			noLeakStr: "supersecret-sub",
+		},
+		{
+			name: "zero bridge_check interval",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridge_check:
+  interval: "0s"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "negative bridge_check interval",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridge_check:
+  interval: "-5s"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "invalid bridge_check url scheme",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridge_check:
+  url: "ftp://127.0.0.1/health"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "reserved DIRECT bridge name",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridges:
+  - "DIRECT"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
 		},
 	}
 

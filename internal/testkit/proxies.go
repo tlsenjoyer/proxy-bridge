@@ -21,29 +21,40 @@ import (
 	"time"
 )
 
-// SOCKS5Proxy is a minimal local SOCKS5 TCP CONNECT server with optional RFC 1929 auth and counters.
+// SOCKS5Proxy is a minimal local SOCKS5 TCP CONNECT / UDP ASSOCIATE server with optional RFC 1929 auth and counters.
 type SOCKS5Proxy struct {
-	Username string
-	Password string
+	Username  string
+	Password  string
+	EnableUDP bool
 
 	ln           net.Listener
 	ConnectCount atomic.Int64
 	AuthCount    atomic.Int64
+	UDPCount     atomic.Int64
 
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
 	wg     sync.WaitGroup
 	closed atomic.Bool
 }
 
-// StartSOCKS5Proxy starts a SOCKS5 server bound strictly to 127.0.0.1 on an ephemeral port.
+// StartSOCKS5Proxy starts a SOCKS5 TCP-only server bound strictly to 127.0.0.1 on an ephemeral port.
 func StartSOCKS5Proxy(username, password string) (*SOCKS5Proxy, error) {
+	return StartSOCKS5ProxyWithUDP(username, password, false)
+}
+
+// StartSOCKS5ProxyWithUDP starts a SOCKS5 server bound strictly to 127.0.0.1 with configurable UDP ASSOCIATE support.
+func StartSOCKS5ProxyWithUDP(username, password string, enableUDP bool) (*SOCKS5Proxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 	p := &SOCKS5Proxy{
-		Username: username,
-		Password: password,
-		ln:       ln,
+		Username:  username,
+		Password:  password,
+		EnableUDP: enableUDP,
+		ln:        ln,
+		conns:     make(map[net.Conn]struct{}),
 	}
 	p.wg.Add(1)
 	go p.serve()
@@ -62,8 +73,25 @@ func (p *SOCKS5Proxy) HostPort() (string, int) {
 func (p *SOCKS5Proxy) Close() error {
 	p.closed.Store(true)
 	err := p.ln.Close()
+	p.mu.Lock()
+	for c := range p.conns {
+		_ = c.Close()
+	}
+	p.mu.Unlock()
 	p.wg.Wait()
 	return err
+}
+
+func (p *SOCKS5Proxy) trackConn(c net.Conn) {
+	p.mu.Lock()
+	p.conns[c] = struct{}{}
+	p.mu.Unlock()
+}
+
+func (p *SOCKS5Proxy) untrackConn(c net.Conn) {
+	p.mu.Lock()
+	delete(p.conns, c)
+	p.mu.Unlock()
 }
 
 func (p *SOCKS5Proxy) serve() {
@@ -76,9 +104,11 @@ func (p *SOCKS5Proxy) serve() {
 			}
 			continue
 		}
+		p.trackConn(conn)
 		p.wg.Add(1)
 		go func(c net.Conn) {
 			defer p.wg.Done()
+			defer p.untrackConn(c)
 			p.handleConn(c)
 		}(conn)
 	}
@@ -124,32 +154,186 @@ func (p *SOCKS5Proxy) handleConn(c net.Conn) {
 	if _, err := io.ReadFull(c, reqHdr[:]); err != nil || reqHdr[0] != 0x05 {
 		return
 	}
-	if reqHdr[1] != 0x01 { // CONNECT only
+	switch reqHdr[1] {
+	case 0x01: // CONNECT
+		targetAddr, err := readSOCKS5Target(c, reqHdr[3])
+		if err != nil {
+			_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+
+		upstream, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+		if err != nil {
+			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		defer upstream.Close()
+
+		p.ConnectCount.Add(1)
+		_ = c.SetDeadline(time.Time{})
+
+		if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}); err != nil {
+			return
+		}
+
+		relayBidirectional(c, upstream)
+	case 0x03: // UDP ASSOCIATE
+		if !p.EnableUDP {
+			_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		if _, err := readSOCKS5Target(c, reqHdr[3]); err != nil {
+			_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			return
+		}
+		p.handleUDPAssociate(c)
+	default:
 		_, _ = c.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
-		return
 	}
+}
 
-	targetAddr, err := readSOCKS5Target(c, reqHdr[3])
+func (p *SOCKS5Proxy) handleUDPAssociate(c net.Conn) {
+	relayConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
-		_, _ = c.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-
-	upstream, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
+	upstreamConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
-		_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_ = relayConn.Close()
+		_, _ = c.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	defer upstream.Close()
 
-	p.ConnectCount.Add(1)
 	_ = c.SetDeadline(time.Time{})
-
-	if _, err := c.Write([]byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0}); err != nil {
+	bndPort := relayConn.LocalAddr().(*net.UDPAddr).Port
+	var reply [10]byte
+	reply[0] = 0x05
+	reply[1] = 0x00
+	reply[2] = 0x00
+	reply[3] = 0x01
+	copy(reply[4:8], net.IPv4(127, 0, 0, 1).To4())
+	binary.BigEndian.PutUint16(reply[8:10], uint16(bndPort))
+	if _, err := c.Write(reply[:]); err != nil {
+		_ = relayConn.Close()
+		_ = upstreamConn.Close()
 		return
 	}
 
-	relayBidirectional(c, upstream)
+	var clientMu sync.Mutex
+	var clientAddr *net.UDPAddr
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Client -> Target
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64*1024)
+		for {
+			n, fromAddr, err := relayConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			dstHostPort, payload, ok := parseSOCKS5UDPPacket(buf[:n])
+			if !ok {
+				continue
+			}
+			dstAddr, err := net.ResolveUDPAddr("udp", dstHostPort)
+			if err != nil {
+				continue
+			}
+			clientMu.Lock()
+			clientAddr = fromAddr
+			clientMu.Unlock()
+
+			p.UDPCount.Add(1)
+			_, _ = upstreamConn.WriteToUDP(payload, dstAddr)
+		}
+	}()
+
+	// Target -> Client
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64*1024)
+		for {
+			n, srcAddr, err := upstreamConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			clientMu.Lock()
+			ca := clientAddr
+			clientMu.Unlock()
+			if ca == nil {
+				continue
+			}
+			wrapped := wrapSOCKS5UDPPacket(srcAddr, buf[:n])
+			_, _ = relayConn.WriteToUDP(wrapped, ca)
+		}
+	}()
+
+	// Association terminates when TCP control connection closes.
+	_, _ = io.Copy(io.Discard, c)
+	_ = relayConn.Close()
+	_ = upstreamConn.Close()
+	wg.Wait()
+}
+
+func parseSOCKS5UDPPacket(pkt []byte) (dst string, payload []byte, ok bool) {
+	if len(pkt) < 4 || pkt[0] != 0x00 || pkt[1] != 0x00 || pkt[2] != 0x00 {
+		return "", nil, false
+	}
+	atyp := pkt[3]
+	off := 4
+	var host string
+	switch atyp {
+	case 0x01:
+		if len(pkt) < off+4+2 {
+			return "", nil, false
+		}
+		host = net.IP(pkt[off : off+4]).String()
+		off += 4
+	case 0x03:
+		if len(pkt) < off+1 {
+			return "", nil, false
+		}
+		dlen := int(pkt[off])
+		off++
+		if len(pkt) < off+dlen+2 {
+			return "", nil, false
+		}
+		host = string(pkt[off : off+dlen])
+		off += dlen
+	case 0x04:
+		if len(pkt) < off+16+2 {
+			return "", nil, false
+		}
+		host = net.IP(pkt[off : off+16]).String()
+		off += 16
+	default:
+		return "", nil, false
+	}
+	port := binary.BigEndian.Uint16(pkt[off : off+2])
+	off += 2
+	return net.JoinHostPort(host, strconv.Itoa(int(port))), pkt[off:], true
+}
+
+func wrapSOCKS5UDPPacket(src *net.UDPAddr, payload []byte) []byte {
+	ip4 := src.IP.To4()
+	if ip4 != nil {
+		out := make([]byte, 10+len(payload))
+		out[3] = 0x01
+		copy(out[4:8], ip4)
+		binary.BigEndian.PutUint16(out[8:10], uint16(src.Port))
+		copy(out[10:], payload)
+		return out
+	}
+	ip16 := src.IP.To16()
+	out := make([]byte, 22+len(payload))
+	out[3] = 0x04
+	copy(out[4:20], ip16)
+	binary.BigEndian.PutUint16(out[20:22], uint16(src.Port))
+	copy(out[22:], payload)
+	return out
 }
 
 func (p *SOCKS5Proxy) handleUserPassAuth(c net.Conn) bool {
@@ -449,4 +633,132 @@ func DialThroughSOCKS5(proxyAddr, targetHost string, targetPort int) (net.Conn, 
 	}
 	_ = c.SetDeadline(time.Time{})
 	return c, nil
+}
+
+// UDPEchoServer is a local loopback UDP server that counts received packets and echoes "ECHO:<payload>".
+type UDPEchoServer struct {
+	conn        *net.UDPConn
+	PacketCount atomic.Int64
+	wg          sync.WaitGroup
+}
+
+// StartUDPEchoServer starts a UDP echo server bound strictly to 127.0.0.1:0.
+func StartUDPEchoServer() (*UDPEchoServer, error) {
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	s := &UDPEchoServer{conn: conn}
+	s.wg.Add(1)
+	go s.serve()
+	return s, nil
+}
+
+func (s *UDPEchoServer) Addr() string {
+	return s.conn.LocalAddr().String()
+}
+
+func (s *UDPEchoServer) HostPort() (string, int) {
+	addr := s.conn.LocalAddr().(*net.UDPAddr)
+	return addr.IP.String(), addr.Port
+}
+
+func (s *UDPEchoServer) Close() error {
+	err := s.conn.Close()
+	s.wg.Wait()
+	return err
+}
+
+func (s *UDPEchoServer) serve() {
+	defer s.wg.Done()
+	buf := make([]byte, 64*1024)
+	for {
+		n, addr, err := s.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		s.PacketCount.Add(1)
+		reply := append([]byte("ECHO:"), buf[:n]...)
+		_, _ = s.conn.WriteToUDP(reply, addr)
+	}
+}
+
+// UDPEchoThroughSOCKS5 performs a SOCKS5 no-auth UDP ASSOCIATE against proxyAddr,
+// sends payload to targetHost:targetPort, and returns the unwrapped response datagram.
+func UDPEchoThroughSOCKS5(proxyAddr, targetHost string, targetPort int, payload []byte, timeout time.Duration) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	c, err := net.DialTimeout("tcp", proxyAddr, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(timeout))
+
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return nil, err
+	}
+	var sel [2]byte
+	if _, err := io.ReadFull(c, sel[:]); err != nil {
+		return nil, err
+	}
+	if sel[0] != 0x05 || sel[1] != 0x00 {
+		return nil, fmt.Errorf("socks5 auth rejected: method=%d", sel[1])
+	}
+
+	// Send UDP ASSOCIATE for 0.0.0.0:0
+	req := []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	if _, err := c.Write(req); err != nil {
+		return nil, err
+	}
+	var respHdr [4]byte
+	if _, err := io.ReadFull(c, respHdr[:]); err != nil {
+		return nil, err
+	}
+	if respHdr[1] != 0x00 {
+		return nil, fmt.Errorf("socks5 udp associate failed: rep=%d", respHdr[1])
+	}
+	bndAddr, err := readSOCKS5Target(c, respHdr[3])
+	if err != nil {
+		return nil, err
+	}
+	relayUDPAddr, err := net.ResolveUDPAddr("udp", bndAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	defer udpConn.Close()
+	_ = udpConn.SetDeadline(time.Now().Add(timeout))
+
+	var dstPkt []byte
+	dstPkt = append(dstPkt, 0x00, 0x00, 0x00)
+	if ip := net.ParseIP(targetHost).To4(); ip != nil {
+		dstPkt = append(dstPkt, 0x01)
+		dstPkt = append(dstPkt, ip...)
+	} else {
+		dstPkt = append(dstPkt, 0x03, byte(len(targetHost)))
+		dstPkt = append(dstPkt, targetHost...)
+	}
+	dstPkt = binary.BigEndian.AppendUint16(dstPkt, uint16(targetPort))
+	dstPkt = append(dstPkt, payload...)
+
+	if _, err := udpConn.WriteToUDP(dstPkt, relayUDPAddr); err != nil {
+		return nil, err
+	}
+
+	buf := make([]byte, 64*1024)
+	n, _, err := udpConn.ReadFromUDP(buf)
+	if err != nil {
+		return nil, err
+	}
+	_, unwrapped, ok := parseSOCKS5UDPPacket(buf[:n])
+	if !ok {
+		return nil, errors.New("invalid SOCKS5 UDP response packet")
+	}
+	return unwrapped, nil
 }

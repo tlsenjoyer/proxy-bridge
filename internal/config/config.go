@@ -45,8 +45,34 @@ type SubscriptionConfig struct {
 
 // BridgeCheckConfig configures Mihomo bridge availability checks.
 type BridgeCheckConfig struct {
-	URL      string        `yaml:"url"`
-	Interval time.Duration `yaml:"interval"`
+	URL         string        `yaml:"url"`
+	Interval    time.Duration `yaml:"interval"`
+	intervalSet bool
+}
+
+// UnmarshalYAML tracks whether interval was explicitly provided so 0s is rejected rather than defaulted.
+func (b *BridgeCheckConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return errors.New("bridge_check must be a YAML mapping")
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		val := value.Content[i+1]
+		switch key {
+		case "url":
+			if err := val.Decode(&b.URL); err != nil {
+				return err
+			}
+		case "interval":
+			if err := val.Decode(&b.Interval); err != nil {
+				return err
+			}
+			b.intervalSet = true
+		default:
+			return fmt.Errorf("field %s not found in type config.BridgeCheckConfig", key)
+		}
+	}
+	return nil
 }
 
 // CountryCheckConfig configures slot exit IP geolocation checks.
@@ -126,9 +152,9 @@ func (c *Config) validateAndNormalize() error {
 		}
 		c.BridgeCheck.URL = strings.TrimSpace(c.BridgeCheck.URL)
 	}
-	if c.BridgeCheck.Interval == 0 {
+	if !c.BridgeCheck.intervalSet && c.BridgeCheck.Interval == 0 {
 		c.BridgeCheck.Interval = DefaultBridgeCheckInt
-	} else if c.BridgeCheck.Interval < 0 {
+	} else if c.BridgeCheck.Interval <= 0 {
 		return errors.New("bridge_check.interval must be positive")
 	}
 
@@ -149,6 +175,9 @@ func (c *Config) validateAndNormalize() error {
 		trimmed := strings.TrimSpace(b)
 		if trimmed == "" {
 			return fmt.Errorf("bridges[%d] must not be empty", i)
+		}
+		if isReservedProxyName(trimmed) {
+			return fmt.Errorf("bridges[%d] name %q is reserved", i, trimmed)
 		}
 		if _, dup := seenBridges[trimmed]; dup {
 			return fmt.Errorf("duplicate bridge name %q", trimmed)
@@ -205,6 +234,15 @@ func (c *Config) validateAndNormalize() error {
 		}
 	}
 	return nil
+}
+
+func isReservedProxyName(name string) bool {
+	switch strings.ToUpper(name) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	default:
+		return false
+	}
 }
 
 func validateHTTPURL(raw, field string, redactURL bool) error {

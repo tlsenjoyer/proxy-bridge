@@ -3,6 +3,7 @@ package mihomo
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"gopkg.in/yaml.v3"
@@ -17,10 +18,12 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 
 	bridgeNames := make([]string, 0, len(bridges))
 	for _, b := range bridges {
-		proxies = append(proxies, b)
-		if name, ok := b["name"].(string); ok && name != "" {
-			bridgeNames = append(bridgeNames, name)
+		name, ok := b["name"].(string)
+		if !ok || name == "" || isReservedProxyName(name) {
+			continue
 		}
+		proxies = append(proxies, b)
+		bridgeNames = append(bridgeNames, name)
 	}
 	if len(bridgeNames) == 0 {
 		bridgeNames = []string{"REJECT"}
@@ -69,6 +72,7 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 				"type":     "fallback",
 				"url":      cfg.BridgeCheck.URL,
 				"interval": checkInterval,
+				"lazy":     false,
 				"proxies":  bridgeNames,
 			},
 		},
@@ -97,9 +101,11 @@ func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
 		node["udp"] = true
 	case "http":
 		node["type"] = "http"
+		node["udp"] = false
 	case "https":
 		node["type"] = "http"
 		node["tls"] = true
+		node["udp"] = false
 		if slot.SkipCertVerify {
 			node["skip-cert-verify"] = true
 		}
@@ -112,4 +118,13 @@ func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
 		node["password"] = eg.Password
 	}
 	return node
+}
+
+func isReservedProxyName(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	default:
+		return false
+	}
 }

@@ -56,6 +56,11 @@ rules:
 	if selected[0]["name"] != "b1" || selected[1]["name"] != "b2" {
 		t.Fatalf("bridge order not preserved: got %v, %v", selected[0]["name"], selected[1]["name"])
 	}
+
+	reservedSelected, reservedMissing := sub.SelectBridges(parsed, []string{"DIRECT", "b1"})
+	if len(reservedSelected) != 1 || reservedSelected[0]["name"] != "b1" || len(reservedMissing) != 1 || reservedMissing[0] != "DIRECT" {
+		t.Fatalf("expected reserved DIRECT to be excluded, got selected=%v missing=%v", reservedSelected, reservedMissing)
+	}
 }
 
 func TestFetchRejectsNonYAMLBase64MissingProxiesAndRedactsURL(t *testing.T) {
