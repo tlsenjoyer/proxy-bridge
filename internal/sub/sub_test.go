@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -105,5 +108,62 @@ func TestFetchRejectsNonYAMLBase64MissingProxiesAndRedactsURL(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "super-secret-sub-token-unreachable") {
 		t.Fatalf("network error leaked subscription URL: %v", err)
+	}
+}
+
+func TestSaveAndLoadFileCache(t *testing.T) {
+	yamlBody := []byte(`
+proxies:
+  - name: "b1"
+    type: socks5
+    server: 127.0.0.1
+    port: 10001
+`)
+	parsed, err := sub.Parse(yamlBody)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	cachePath := filepath.Join(t.TempDir(), "state", "subscription.yaml")
+	if err := sub.SaveFile(cachePath, parsed); err != nil {
+		t.Fatalf("SaveFile failed: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(cachePath)
+		if err != nil {
+			t.Fatalf("stat cache: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("cache file perm = %04o, want 0600", info.Mode().Perm())
+		}
+		dirInfo, err := os.Stat(filepath.Dir(cachePath))
+		if err != nil {
+			t.Fatalf("stat cache dir: %v", err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("cache dir perm = %04o, want 0700", dirInfo.Mode().Perm())
+		}
+	}
+
+	loaded, err := sub.LoadFile(cachePath)
+	if err != nil {
+		t.Fatalf("LoadFile failed: %v", err)
+	}
+	selected, missing := sub.SelectBridges(loaded, []string{"b1"})
+	if len(missing) != 0 || len(selected) != 1 || selected[0]["name"] != "b1" {
+		t.Fatalf("unexpected bridges from cache: selected=%v missing=%v", selected, missing)
+	}
+
+	badPath := filepath.Join(t.TempDir(), "bad.yaml")
+	if err := os.WriteFile(badPath, []byte("bm90LXlhbWw="), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sub.LoadFile(badPath); err == nil {
+		t.Fatalf("expected LoadFile to reject Base64/non-YAML cache")
+	}
+
+	if _, err := sub.LoadFile(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+		t.Fatalf("expected LoadFile to fail on missing file")
 	}
 }

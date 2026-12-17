@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -199,5 +201,55 @@ func (p *Process) deleteConnection(ctx context.Context, id string) error {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("close connection %q: unexpected status %d (%s)", id, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
+	return nil
+}
+
+// ReloadConfig writes configYAML to a staged file and hot-reloads Mihomo via PUT /configs?force=true.
+// Existing unchanged listeners and active connections remain uninterrupted, and invalid configs leave the running state intact.
+func (p *Process) ReloadConfig(ctx context.Context, configYAML []byte) error {
+	if p == nil || p.workDir == "" {
+		return errors.New("mihomo process not initialized")
+	}
+	nextPath := filepath.Join(p.workDir, "mihomo.yaml.next")
+	if err := writeFileAtomic(nextPath, configYAML, 0o600); err != nil {
+		return fmt.Errorf("write staged mihomo config: %w", err)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(nextPath)
+		}
+	}()
+
+	payload, err := json.Marshal(struct {
+		Path string `json:"path"`
+	}{Path: nextPath})
+	if err != nil {
+		return fmt.Errorf("marshal reload payload: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, p.ControllerURL()+"/configs?force=true", bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("build reload config request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+p.secret)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("reload mihomo config: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("reload mihomo config: unexpected status %d (%s)", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	livePath := filepath.Join(p.workDir, "mihomo.yaml")
+	if err := os.Rename(nextPath, livePath); err != nil {
+		return fmt.Errorf("commit mihomo.yaml: %w", err)
+	}
+	cleanup = false
 	return nil
 }

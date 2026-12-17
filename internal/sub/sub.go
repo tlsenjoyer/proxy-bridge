@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
+	"github.com/tlsenjoyer/proxy-bridge/internal/fssec"
 	"gopkg.in/yaml.v3"
 )
 
@@ -93,6 +96,38 @@ func Parse(data []byte) (*Subscription, error) {
 		Proxies: proxies,
 		Raw:     bytes.Clone(data),
 	}, nil
+}
+
+// SaveFile persists the raw valid subscription YAML to path with owner-only permissions.
+func SaveFile(path string, s *Subscription) error {
+	if s == nil || len(s.Raw) == 0 {
+		return errors.New("cannot save empty subscription")
+	}
+	if err := fssec.EnsureOwnerOnlyDir(filepath.Dir(path)); err != nil {
+		return fmt.Errorf("secure subscription cache dir: %w", err)
+	}
+	if err := fssec.WriteFileOwnerOnly(path, s.Raw); err != nil {
+		return fmt.Errorf("write subscription cache: %w", err)
+	}
+	return nil
+}
+
+// LoadFile reads and strictly parses a cached Mihomo YAML subscription from disk.
+func LoadFile(path string) (*Subscription, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("read cached subscription: %w", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxSubscriptionBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read cached subscription: %w", err)
+	}
+	if len(data) > maxSubscriptionBytes {
+		return nil, fmt.Errorf("cached subscription exceeds %d bytes limit", maxSubscriptionBytes)
+	}
+	return Parse(data)
 }
 
 // SelectBridges extracts bridge node definitions in the exact order requested by bridgeNames.

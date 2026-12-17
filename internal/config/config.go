@@ -41,8 +41,34 @@ type Config struct {
 
 // SubscriptionConfig configures the remote Mihomo YAML subscription.
 type SubscriptionConfig struct {
-	URL             string        `yaml:"url"`
-	RefreshInterval time.Duration `yaml:"refresh_interval"`
+	URL                string        `yaml:"url"`
+	RefreshInterval    time.Duration `yaml:"refresh_interval"`
+	refreshIntervalSet bool
+}
+
+// UnmarshalYAML tracks whether refresh_interval was explicitly provided so 0s is rejected rather than defaulted.
+func (s *SubscriptionConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return errors.New("subscription must be a YAML mapping")
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		val := value.Content[i+1]
+		switch key {
+		case "url":
+			if err := val.Decode(&s.URL); err != nil {
+				return err
+			}
+		case "refresh_interval":
+			if err := val.Decode(&s.RefreshInterval); err != nil {
+				return err
+			}
+			s.refreshIntervalSet = true
+		default:
+			return fmt.Errorf("field %s not found in type config.SubscriptionConfig", key)
+		}
+	}
+	return nil
 }
 
 // BridgeCheckConfig configures Mihomo bridge availability checks.
@@ -168,9 +194,9 @@ func (c *Config) validateAndNormalize() error {
 		return err
 	}
 	c.Subscription.URL = strings.TrimSpace(c.Subscription.URL)
-	if c.Subscription.RefreshInterval == 0 {
+	if !c.Subscription.refreshIntervalSet && c.Subscription.RefreshInterval == 0 {
 		c.Subscription.RefreshInterval = DefaultSubRefreshInterval
-	} else if c.Subscription.RefreshInterval < 0 {
+	} else if c.Subscription.RefreshInterval <= 0 {
 		return errors.New("subscription.refresh_interval must be positive")
 	}
 

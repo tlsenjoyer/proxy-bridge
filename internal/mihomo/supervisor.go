@@ -31,6 +31,7 @@ type StartOptions struct {
 // Process represents a running supervised proxy-bridge-mihomo child process.
 type Process struct {
 	cmd            *exec.Cmd
+	workDir        string
 	controllerAddr string
 	secret         string
 	httpClient     *http.Client
@@ -99,6 +100,7 @@ func Start(ctx context.Context, opts StartOptions) (*Process, error) {
 
 	p := &Process{
 		cmd:            cmd,
+		workDir:        opts.WorkDir,
 		controllerAddr: opts.ControllerAddr,
 		secret:         opts.Secret,
 		httpClient:     &http.Client{Timeout: 2 * time.Second},
@@ -122,6 +124,11 @@ func Start(ctx context.Context, opts StartOptions) (*Process, error) {
 // Done returns a channel that receives the child exit error when proxy-bridge-mihomo terminates.
 func (p *Process) Done() <-chan error {
 	return p.waitCh
+}
+
+// ControllerAddr returns the host:port address for Mihomo's external-controller API.
+func (p *Process) ControllerAddr() string {
+	return p.controllerAddr
 }
 
 // ControllerURL returns the base HTTP URL for Mihomo's external-controller API.
