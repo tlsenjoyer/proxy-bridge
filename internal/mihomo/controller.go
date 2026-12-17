@@ -9,8 +9,98 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
+
+// ProxyHistoryEntry represents a single Mihomo health-check delay measurement.
+type ProxyHistoryEntry struct {
+	Time  string `json:"time"`
+	Delay int    `json:"delay"`
+}
+
+// ProxyInfo holds per-proxy or per-group runtime metadata from Mihomo GET /proxies.
+type ProxyInfo struct {
+	Name    string              `json:"name"`
+	Type    string              `json:"type"`
+	Alive   bool                `json:"alive"`
+	Now     string              `json:"now"`
+	All     []string            `json:"all"`
+	History []ProxyHistoryEntry `json:"history"`
+}
+
+// ProxyStatuses queries Mihomo GET /proxies and returns the bridges group selection plus all proxy entries.
+func (p *Process) ProxyStatuses(ctx context.Context) (selected string, proxies map[string]ProxyInfo, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.ControllerURL()+"/proxies", nil)
+	if err != nil {
+		return "", nil, fmt.Errorf("build list proxies request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+p.secret)
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("query mihomo proxies: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", nil, fmt.Errorf("query mihomo proxies: unexpected status %d (%s)", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var payload struct {
+		Proxies map[string]ProxyInfo `json:"proxies"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", nil, fmt.Errorf("decode mihomo proxies: %w", err)
+	}
+	if grp, ok := payload.Proxies["bridges"]; ok {
+		selected = grp.Now
+	}
+	return selected, payload.Proxies, nil
+}
+
+// TestProxyDelay runs an on-demand Mihomo delay test for proxyName against checkURL.
+func (p *Process) TestProxyDelay(ctx context.Context, proxyName, checkURL string, timeout time.Duration) (int, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	ms := int(timeout.Milliseconds())
+	if ms < 100 {
+		ms = 100
+	}
+	q := url.Values{}
+	q.Set("timeout", strconv.Itoa(ms))
+	q.Set("url", checkURL)
+
+	endpoint := fmt.Sprintf("%s/proxies/%s/delay?%s", p.ControllerURL(), url.PathEscape(proxyName), q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, fmt.Errorf("build delay request for %q: %w", proxyName, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+p.secret)
+
+	client := &http.Client{Timeout: timeout + time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("delay test %q: %w", proxyName, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("delay test %q failed: HTTP %d (%s)", proxyName, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var out struct {
+		Delay int `json:"delay"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, fmt.Errorf("decode delay response for %q: %w", proxyName, err)
+	}
+	return out.Delay, nil
+}
 
 // SetSlotGate switches gate-<slotName> between egress-<slotName> (allow=true) and REJECT (allow=false).
 func (p *Process) SetSlotGate(ctx context.Context, slotName string, allow bool) error {
