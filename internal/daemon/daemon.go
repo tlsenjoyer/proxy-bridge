@@ -53,6 +53,11 @@ func Run(ctx context.Context, opts RunOptions) error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
+	eventLogger, err := OpenEventLogger(stateDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = eventLogger.Close() }()
 
 	mihomoBin, err := mihomo.FindBinary(opts.MihomoBin)
 	if err != nil {
@@ -74,15 +79,20 @@ func Run(ctx context.Context, opts RunOptions) error {
 	if err != nil {
 		return err
 	}
-	mihomoYAML, err := mihomo.BuildConfig(cfg, bridges, ctrlAddr, secret)
+	probeCfg, err := mihomo.ReserveProbe()
+	if err != nil {
+		return err
+	}
+	mihomoYAML, err := mihomo.BuildConfig(cfg, bridges, ctrlAddr, secret, probeCfg)
 	if err != nil {
 		return err
 	}
 
-	listenAddrs := make([]string, 0, len(cfg.Slots))
+	listenAddrs := make([]string, 0, len(cfg.Slots)+1)
 	for _, s := range cfg.Slots {
 		listenAddrs = append(listenAddrs, fmt.Sprintf("127.0.0.1:%d", s.Port))
 	}
+	listenAddrs = append(listenAddrs, fmt.Sprintf("127.0.0.1:%d", probeCfg.Port))
 
 	mihomoWorkDir := filepath.Join(stateDir, "mihomo")
 	proc, err := mihomo.Start(ctx, mihomo.StartOptions{
@@ -98,13 +108,22 @@ func Run(ctx context.Context, opts RunOptions) error {
 		return err
 	}
 
+	gateCtx, cancelGates := context.WithCancel(ctx)
+	defer cancelGates()
+	gateCtrl := NewGateController(proc, probeCfg, cfg, eventLogger, logOut)
+	gateCtrl.Start(gateCtx)
+
 	fmt.Fprintf(logOut, "proxy-bridge ready: %d slot(s), %d bridge(s)\n", len(cfg.Slots), len(bridges))
 
 	select {
 	case <-ctx.Done():
+		cancelGates()
+		gateCtrl.Wait()
 		_ = proc.Stop(5 * time.Second)
 		return nil
 	case waitErr, ok := <-proc.Done():
+		cancelGates()
+		gateCtrl.Wait()
 		if !ok || waitErr == nil {
 			return fmt.Errorf("%s exited unexpectedly: %s", mihomo.BinaryName(), proc.Output())
 		}

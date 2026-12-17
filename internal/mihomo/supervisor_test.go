@@ -17,7 +17,7 @@ import (
 	"github.com/tlsenjoyer/proxy-bridge/internal/testkit"
 )
 
-func TestStartDoesNotRaceInitialSlotRequest(t *testing.T) {
+func TestStartInitialGateProbeAndTargetedDisconnect(t *testing.T) {
 	mihomoBin := os.Getenv("PROXY_BRIDGE_MIHOMO_BIN")
 	if mihomoBin == "" {
 		t.Skip("PROXY_BRIDGE_MIHOMO_BIN not set")
@@ -27,6 +27,26 @@ func TestStartDoesNotRaceInitialSlotRequest(t *testing.T) {
 		_, _ = w.Write([]byte("OK"))
 	}))
 	defer targetSrv.Close()
+
+	// Long-lived TCP echo server to test targeted connection closing.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+	echoAddr := echoLn.Addr().(*net.TCPAddr)
 
 	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
@@ -48,82 +68,180 @@ func TestStartDoesNotRaceInitialSlotRequest(t *testing.T) {
 	b1H, b1P := b1.HostPort()
 	eg1H, eg1P := eg1.HostPort()
 
-	for iter := 0; iter < 10; iter++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		slotPort := ln.Addr().(*net.TCPAddr).Port
-		_ = ln.Close()
+	slot1Port := freeLoopbackPort(t)
+	slot2Port := freeLoopbackPort(t)
 
-		cfg := &config.Config{
-			BridgeCheck: config.BridgeCheckConfig{
-				URL:      healthSrv.URL + "/health",
-				Interval: 1 * time.Second,
-			},
-			Slots: []config.SlotConfig{
-				{
-					Name:    "slot-1",
-					Port:    slotPort,
-					Country: "US",
-					ParsedEgress: config.EgressProxy{
-						Scheme:   "socks5",
-						Host:     eg1H,
-						Port:     eg1P,
-						Username: "e1u",
-						Password: "e1p",
-					},
+	cfg := &config.Config{
+		BridgeCheck: config.BridgeCheckConfig{
+			URL:      healthSrv.URL + "/health",
+			Interval: 1 * time.Second,
+		},
+		Slots: []config.SlotConfig{
+			{
+				Name:    "slot-1",
+				Port:    slot1Port,
+				Country: "US",
+				ParsedEgress: config.EgressProxy{
+					Scheme:   "socks5",
+					Host:     eg1H,
+					Port:     eg1P,
+					Username: "e1u",
+					Password: "e1p",
 				},
 			},
-		}
-		bridges := []map[string]any{
-			{"name": "b1", "type": "socks5", "server": b1H, "port": b1P, "username": "b1u", "password": "b1p"},
-		}
-		ctrlAddr, secret, err := mihomo.ReserveController()
-		if err != nil {
-			t.Fatal(err)
-		}
-		yamlBytes, err := mihomo.BuildConfig(cfg, bridges, ctrlAddr, secret)
-		if err != nil {
-			t.Fatal(err)
-		}
+			{
+				Name:    "slot-10",
+				Port:    slot2Port,
+				Country: "US",
+				ParsedEgress: config.EgressProxy{
+					Scheme:   "socks5",
+					Host:     eg1H,
+					Port:     eg1P,
+					Username: "e1u",
+					Password: "e1p",
+				},
+			},
+		},
+	}
+	bridges := []map[string]any{
+		{"name": "b1", "type": "socks5", "server": b1H, "port": b1P, "username": "b1u", "password": "b1p"},
+	}
+	ctrlAddr, secret, err := mihomo.ReserveController()
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeCfg, err := mihomo.ReserveProbe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	yamlBytes, err := mihomo.BuildConfig(cfg, bridges, ctrlAddr, secret, probeCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-		slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPort)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		proc, err := mihomo.Start(ctx, mihomo.StartOptions{
-			BinaryPath:     mihomoBin,
-			WorkDir:        t.TempDir(),
-			ConfigYAML:     yamlBytes,
-			ControllerAddr: ctrlAddr,
-			Secret:         secret,
-			ListenAddrs:    []string{slotAddr},
-			ReadyTimeout:   10 * time.Second,
-		})
-		if err != nil {
-			cancel()
-			t.Fatalf("iter %d Start failed: %v", iter, err)
-		}
+	slot1Addr := fmt.Sprintf("127.0.0.1:%d", slot1Port)
+	slot2Addr := fmt.Sprintf("127.0.0.1:%d", slot2Port)
+	probeAddr := fmt.Sprintf("127.0.0.1:%d", probeCfg.Port)
 
-		proxyURL, _ := url.Parse("http://" + slotAddr)
-		client := &http.Client{
-			Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
-			Timeout:   3 * time.Second,
-		}
-		resp, err := client.Get(targetSrv.URL)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			code := 0
-			if resp != nil {
-				code = resp.StatusCode
-				_, _ = io.ReadAll(resp.Body)
-				_ = resp.Body.Close()
-			}
-			out := proc.Output()
-			_ = proc.Stop(2 * time.Second)
-			cancel()
-			t.Fatalf("iter %d immediate request failed: err=%v status=%d output:\n%s", iter, err, code, out)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	proc, err := mihomo.Start(ctx, mihomo.StartOptions{
+		BinaryPath:     mihomoBin,
+		WorkDir:        t.TempDir(),
+		ConfigYAML:     yamlBytes,
+		ControllerAddr: ctrlAddr,
+		Secret:         secret,
+		ListenAddrs:    []string{slot1Addr, slot2Addr, probeAddr},
+		ReadyTimeout:   10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = proc.Stop(2 * time.Second) }()
+
+	// 1. Initially both slots must reject client traffic (gate starts at REJECT).
+	slot1Client := httpClientViaProxy(slot1Addr, "", "")
+	if resp, err := slot1Client.Get(targetSrv.URL); err == nil && resp.StatusCode == http.StatusOK {
 		_ = resp.Body.Close()
-		_ = proc.Stop(2 * time.Second)
-		cancel()
+		t.Fatalf("expected slot-1 to reject initial request while gate is REJECT")
+	}
+
+	// 2. Internal probe must bypass gate-slot-1 and succeed while slot-1 is blocked.
+	probeClient := httpClientViaProxy(probeAddr, "probe-slot-1", probeCfg.Secret)
+	resp, err := probeClient.Get(targetSrv.URL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("internal-probe failed while slot blocked: err=%v resp=%v output:\n%s", err, resp, proc.Output())
+	}
+	_ = resp.Body.Close()
+
+	// 3. Open both slot-1 and slot-10 via SetSlotGate.
+	if err := proc.SetSlotGate(ctx, "slot-1", true); err != nil {
+		t.Fatalf("SetSlotGate(slot-1, true): %v", err)
+	}
+	if err := proc.SetSlotGate(ctx, "slot-10", true); err != nil {
+		t.Fatalf("SetSlotGate(slot-10, true): %v", err)
+	}
+
+	resp, err = slot1Client.Get(targetSrv.URL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("slot-1 after unlock failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	// 4. Open long-lived TCP connections on both slot-1 and slot-10.
+	c1, err := testkit.DialThroughSOCKS5(slot1Addr, echoAddr.IP.String(), echoAddr.Port)
+	if err != nil {
+		t.Fatalf("dial slot-1 echo: %v", err)
+	}
+	defer c1.Close()
+	c10, err := testkit.DialThroughSOCKS5(slot2Addr, echoAddr.IP.String(), echoAddr.Port)
+	if err != nil {
+		t.Fatalf("dial slot-10 echo: %v", err)
+	}
+	defer c10.Close()
+
+	assertEcho(t, c1, "s1-before")
+	assertEcho(t, c10, "s10-before")
+
+	// 5. Block slot-1 and close its connections: slot-1 must drop, slot-10 must survive, probe must still work.
+	if err := proc.SetSlotGate(ctx, "slot-1", false); err != nil {
+		t.Fatalf("SetSlotGate(slot-1, false): %v", err)
+	}
+	if err := proc.CloseSlotConnections(ctx, "slot-1"); err != nil {
+		t.Fatalf("CloseSlotConnections(slot-1): %v", err)
+	}
+
+	// slot-1 connection should observe EOF/error promptly.
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 16)
+	if _, err := c1.Read(buf); err == nil {
+		t.Fatalf("expected closed slot-1 connection to fail read")
+	}
+
+	// slot-10 (prefix collision test!) must stay open and echo cleanly.
+	assertEcho(t, c10, "s10-after")
+
+	// Probe still works while slot-1 is blocked.
+	resp, err = probeClient.Get(targetSrv.URL)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("internal-probe failed after slot-1 block: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+}
+
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return p
+}
+
+func httpClientViaProxy(proxyAddr, user, pass string) *http.Client {
+	u := &url.URL{Scheme: "http", Host: proxyAddr}
+	if user != "" {
+		u.User = url.UserPassword(user, pass)
+	}
+	return &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(u), DisableKeepAlives: true},
+		Timeout:   3 * time.Second,
+	}
+}
+
+func assertEcho(t *testing.T, c net.Conn, msg string) {
+	t.Helper()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(c, msg); err != nil {
+		t.Fatalf("write %q: %v", msg, err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatalf("read %q: %v", msg, err)
+	}
+	if string(got) != msg {
+		t.Fatalf("echo = %q, want %q", string(got), msg)
 	}
 }

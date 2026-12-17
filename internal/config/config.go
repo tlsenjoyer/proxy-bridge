@@ -21,6 +21,8 @@ const (
 	DefaultBridgeCheckURL     = "http://www.gstatic.com/generate_204"
 	DefaultBridgeCheckInt     = 30 * time.Second
 	DefaultCountryCheckInt    = 5 * time.Minute
+	DefaultGeoService1        = "https://api.country.is/"
+	DefaultGeoService2        = "https://ipinfo.io/json"
 )
 
 var (
@@ -77,8 +79,36 @@ func (b *BridgeCheckConfig) UnmarshalYAML(value *yaml.Node) error {
 
 // CountryCheckConfig configures slot exit IP geolocation checks.
 type CountryCheckConfig struct {
-	Interval time.Duration `yaml:"interval"`
-	Services []string      `yaml:"services"`
+	Interval    time.Duration `yaml:"interval"`
+	Services    []string      `yaml:"services"`
+	intervalSet bool
+	servicesSet bool
+}
+
+// UnmarshalYAML tracks whether interval and services were explicitly provided so invalid values are rejected rather than defaulted.
+func (c *CountryCheckConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind != yaml.MappingNode {
+		return errors.New("country_check must be a YAML mapping")
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		val := value.Content[i+1]
+		switch key {
+		case "interval":
+			if err := val.Decode(&c.Interval); err != nil {
+				return err
+			}
+			c.intervalSet = true
+		case "services":
+			if err := val.Decode(&c.Services); err != nil {
+				return err
+			}
+			c.servicesSet = true
+		default:
+			return fmt.Errorf("field %s not found in type config.CountryCheckConfig", key)
+		}
+	}
+	return nil
 }
 
 // SlotConfig defines a persistent local proxy slot for a browser profile.
@@ -158,13 +188,19 @@ func (c *Config) validateAndNormalize() error {
 		return errors.New("bridge_check.interval must be positive")
 	}
 
-	if c.CountryCheck.Interval == 0 {
+	if !c.CountryCheck.intervalSet && c.CountryCheck.Interval == 0 {
 		c.CountryCheck.Interval = DefaultCountryCheckInt
-	} else if c.CountryCheck.Interval < 0 {
+	} else if c.CountryCheck.Interval <= 0 {
 		return errors.New("country_check.interval must be positive")
 	}
+	if !c.CountryCheck.servicesSet && len(c.CountryCheck.Services) == 0 {
+		c.CountryCheck.Services = []string{DefaultGeoService1, DefaultGeoService2}
+	}
+	if len(c.CountryCheck.Services) != 2 {
+		return errors.New("country_check.services must contain exactly 2 URLs")
+	}
 	for i, svc := range c.CountryCheck.Services {
-		if err := validateHTTPURL(svc, fmt.Sprintf("country_check.services[%d]", i), false); err != nil {
+		if err := validateHTTPURL(svc, fmt.Sprintf("country_check.services[%d]", i), true); err != nil {
 			return err
 		}
 		c.CountryCheck.Services[i] = strings.TrimSpace(svc)

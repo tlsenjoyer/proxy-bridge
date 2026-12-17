@@ -190,6 +190,15 @@ slots:
 	if cfg.BridgeCheck.URL != config.DefaultBridgeCheckURL {
 		t.Fatalf("BridgeCheck.URL = %q, want default %q", cfg.BridgeCheck.URL, config.DefaultBridgeCheckURL)
 	}
+	if len(cfg.CountryCheck.Services) != 2 ||
+		cfg.CountryCheck.Services[0] != config.DefaultGeoService1 ||
+		cfg.CountryCheck.Services[1] != config.DefaultGeoService2 {
+		t.Fatalf("CountryCheck.Services = %v, want defaults [%s %s]",
+			cfg.CountryCheck.Services, config.DefaultGeoService1, config.DefaultGeoService2)
+	}
+	if cfg.CountryCheck.Interval != config.DefaultCountryCheckInt {
+		t.Fatalf("CountryCheck.Interval = %v, want %v", cfg.CountryCheck.Interval, config.DefaultCountryCheckInt)
+	}
 
 	customBridgeCheckYAML := `
 subscription:
@@ -349,6 +358,113 @@ subscription:
   url: "https://sub.example.com/tok"
 bridges:
   - "DIRECT"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "zero country_check interval",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  interval: "0s"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "negative country_check interval",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  interval: "-1m"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "explicit empty country_check services",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  services: []
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "only one country_check service",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  services:
+    - "https://api.country.is/"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "three country_check services",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  services:
+    - "https://api.country.is/"
+    - "https://ipinfo.io/json"
+    - "https://ifconfig.co/json"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "invalid country_check service scheme without leaking secret",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  services:
+    - "ftp://geo-user:geo-secret-pw@127.0.0.1/geo"
+    - "https://ipinfo.io/json"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+			noLeakStr: "geo-secret-pw",
+		},
+		{
+			name: "country_check service missing host",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+country_check:
+  services:
+    - "https:///no-host"
+    - "https://ipinfo.io/json"
 slots:
   - name: "s1"
     port: 20001

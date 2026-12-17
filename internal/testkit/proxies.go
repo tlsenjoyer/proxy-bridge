@@ -1,6 +1,7 @@
 package testkit
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -26,6 +27,8 @@ type SOCKS5Proxy struct {
 	Username  string
 	Password  string
 	EnableUDP bool
+	Label     string
+	Tracker   *EgressTracker
 
 	ln           net.Listener
 	ConnectCount atomic.Int64
@@ -167,7 +170,12 @@ func (p *SOCKS5Proxy) handleConn(c net.Conn) {
 			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 			return
 		}
-		defer upstream.Close()
+		localAddr := upstream.LocalAddr().String()
+		p.Tracker.Register(localAddr, p.Label)
+		defer func() {
+			p.Tracker.Unregister(localAddr)
+			_ = upstream.Close()
+		}()
 
 		p.ConnectCount.Add(1)
 		_ = c.SetDeadline(time.Time{})
@@ -403,6 +411,8 @@ func readSOCKS5Target(r io.Reader, atyp byte) (string, error) {
 type HTTPProxy struct {
 	Username string
 	Password string
+	Label    string
+	Tracker  *EgressTracker
 
 	ln           net.Listener
 	srv          *http.Server
@@ -494,15 +504,19 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
+		localAddr := upstream.LocalAddr().String()
+		p.Tracker.Register(localAddr, p.Label)
+		defer func() {
+			p.Tracker.Unregister(localAddr)
+			_ = upstream.Close()
+		}()
 		hj, ok := w.(http.Hijacker)
 		if !ok {
-			_ = upstream.Close()
 			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
 			return
 		}
 		clientConn, bufRW, err := hj.Hijack()
 		if err != nil {
-			_ = upstream.Close()
 			return
 		}
 		_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
@@ -511,7 +525,6 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		relayBidirectional(clientConn, upstream)
 		_ = clientConn.Close()
-		_ = upstream.Close()
 		return
 	}
 
@@ -520,7 +533,26 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.Header.Del("Proxy-Authorization")
 	outReq.Header.Del("Proxy-Connection")
 
-	resp, err := http.DefaultTransport.RoundTrip(outReq)
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			localAddr := c.LocalAddr().String()
+			p.Tracker.Register(localAddr, p.Label)
+			return &trackedConn{
+				Conn: c,
+				onClose: func() {
+					p.Tracker.Unregister(localAddr)
+				},
+			}, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+
+	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -534,6 +566,17 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+type trackedConn struct {
+	net.Conn
+	once    sync.Once
+	onClose func()
+}
+
+func (c *trackedConn) Close() error {
+	c.once.Do(c.onClose)
+	return c.Conn.Close()
 }
 
 func relayBidirectional(a, b net.Conn) {
