@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -100,7 +101,7 @@ func SelectBridges(s *Subscription, bridgeNames []string) (selected []map[string
 	byName := make(map[string]map[string]any, len(s.Proxies))
 	for _, p := range s.Proxies {
 		name, ok := p["name"].(string)
-		if !ok || name == "" {
+		if !ok || name == "" || isReservedProxyName(name) {
 			continue
 		}
 		if _, exists := byName[name]; !exists {
@@ -117,6 +118,15 @@ func SelectBridges(s *Subscription, bridgeNames []string) (selected []map[string
 		selected = append(selected, cloneMap(node))
 	}
 	return selected, missing
+}
+
+func isReservedProxyName(name string) bool {
+	switch strings.ToUpper(strings.TrimSpace(name)) {
+	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
+		return true
+	default:
+		return false
+	}
 }
 
 func cloneMap(src map[string]any) map[string]any {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -23,6 +24,7 @@ type StartOptions struct {
 	ConfigYAML     []byte
 	ControllerAddr string
 	Secret         string
+	ListenAddrs    []string
 	ReadyTimeout   time.Duration
 }
 
@@ -109,7 +111,7 @@ func Start(ctx context.Context, opts StartOptions) (*Process, error) {
 		close(p.waitCh)
 	}()
 
-	if err := p.waitReady(ctx, opts.ReadyTimeout); err != nil {
+	if err := p.waitReady(ctx, opts.ReadyTimeout, opts.ListenAddrs); err != nil {
 		_ = p.Stop(3 * time.Second)
 		return nil, err
 	}
@@ -162,9 +164,8 @@ func (p *Process) Stop(timeout time.Duration) error {
 	}
 }
 
-func (p *Process) waitReady(ctx context.Context, timeout time.Duration) error {
+func (p *Process) waitReady(ctx context.Context, timeout time.Duration, listenAddrs []string) error {
 	deadline := time.Now().Add(timeout)
-	versionURL := p.ControllerURL() + "/version"
 
 	for {
 		select {
@@ -178,14 +179,14 @@ func (p *Process) waitReady(ctx context.Context, timeout time.Duration) error {
 		default:
 		}
 
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, versionURL, nil)
-		req.Header.Set("Authorization", "Bearer "+p.secret)
-		resp, err := p.httpClient.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
+		if p.controllerAndListenersReady(ctx, listenAddrs) {
+			// Mihomo's listener sockets can accept connections briefly before internal tunnel/provider wiring settles.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(100 * time.Millisecond):
 			}
+			return nil
 		}
 
 		if time.Now().After(deadline) {
@@ -193,6 +194,54 @@ func (p *Process) waitReady(ctx context.Context, timeout time.Duration) error {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+}
+
+func (p *Process) controllerAndListenersReady(ctx context.Context, listenAddrs []string) bool {
+	if !p.getOK(ctx, "/version", nil) {
+		return false
+	}
+	var proxiesResp struct {
+		Proxies map[string]any `json:"proxies"`
+	}
+	if !p.getOK(ctx, "/proxies", &proxiesResp) || len(proxiesResp.Proxies) == 0 {
+		return false
+	}
+	var rulesResp struct {
+		Rules []any `json:"rules"`
+	}
+	if !p.getOK(ctx, "/rules", &rulesResp) || len(rulesResp.Rules) == 0 {
+		return false
+	}
+	for _, addr := range listenAddrs {
+		c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+		if err != nil {
+			return false
+		}
+		_ = c.Close()
+	}
+	return true
+}
+
+func (p *Process) getOK(ctx context.Context, path string, dst any) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.ControllerURL()+path, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+p.secret)
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	if dst != nil {
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func removeStaleCacheDB(workDir string) error {

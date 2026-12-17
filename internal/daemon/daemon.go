@@ -79,6 +79,11 @@ func Run(ctx context.Context, opts RunOptions) error {
 		return err
 	}
 
+	listenAddrs := make([]string, 0, len(cfg.Slots))
+	for _, s := range cfg.Slots {
+		listenAddrs = append(listenAddrs, fmt.Sprintf("127.0.0.1:%d", s.Port))
+	}
+
 	mihomoWorkDir := filepath.Join(stateDir, "mihomo")
 	proc, err := mihomo.Start(ctx, mihomo.StartOptions{
 		BinaryPath:     mihomoBin,
@@ -86,6 +91,7 @@ func Run(ctx context.Context, opts RunOptions) error {
 		ConfigYAML:     mihomoYAML,
 		ControllerAddr: ctrlAddr,
 		Secret:         secret,
+		ListenAddrs:    listenAddrs,
 		ReadyTimeout:   15 * time.Second,
 	})
 	if err != nil {
