@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
+	"github.com/tlsenjoyer/proxy-bridge/internal/autostart"
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"github.com/tlsenjoyer/proxy-bridge/internal/daemon"
 )
@@ -24,6 +26,10 @@ func main() {
 		err = runCheck(os.Args[2:])
 	case "run":
 		err = runServe(os.Args[2:])
+	case "install":
+		err = runInstall(os.Args[2:])
+	case "uninstall":
+		err = runUninstall(os.Args[2:])
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -43,6 +49,8 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "Usage:")
 	fmt.Fprintln(os.Stderr, "  proxy-bridge check --config <path>")
 	fmt.Fprintln(os.Stderr, "  proxy-bridge run --config <path> [--state-dir <dir>] [--mihomo-bin <path>]")
+	fmt.Fprintln(os.Stderr, "  proxy-bridge install --config <path> [--state-dir <dir>]")
+	fmt.Fprintln(os.Stderr, "  proxy-bridge uninstall [--state-dir <dir>]")
 }
 
 func runCheck(args []string) error {
@@ -82,4 +90,47 @@ func runServe(args []string) error {
 		StateDir:   *stateDir,
 		MihomoBin:  *mihomoBin,
 	})
+}
+
+func runInstall(args []string) error {
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config.yaml")
+	stateDir := fs.String("state-dir", "", "local state directory (optional)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cfgPath == "" {
+		return fmt.Errorf("--config is required")
+	}
+
+	res, err := autostart.Install(context.Background(), autostart.Options{
+		ConfigPath:   *cfgPath,
+		StateDir:     *stateDir,
+		PassStateDir: *stateDir != "",
+	})
+	if err != nil {
+		return err
+	}
+	if res.Activated {
+		fmt.Printf("autostart installed (%s)\n", strings.Join(res.ArtifactPaths, ", "))
+	} else {
+		fmt.Printf("autostart files written (%s); user service manager not active\n", strings.Join(res.ArtifactPaths, ", "))
+	}
+	return nil
+}
+
+func runUninstall(args []string) error {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "local state directory (optional)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if _, err := autostart.Uninstall(context.Background(), autostart.Options{
+		StateDir: *stateDir,
+	}); err != nil {
+		return err
+	}
+	fmt.Println("autostart uninstalled")
+	return nil
 }
