@@ -105,7 +105,7 @@ func TestHotReloadAtomicReplacePreservesUnchangedStreamAndBlocksModifiedAddedSlo
 	}
 	defer bridge1.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	egA, err := testkit.StartSOCKS5Proxy("hr-eau", "hr-eap")
 	if err != nil {
 		t.Fatal(err)
@@ -178,11 +178,11 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-b"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://hr-eau:hr-eap@%s", egA.Addr()),
@@ -237,15 +237,15 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-b"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-c"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "DE"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://hr-eau:hr-eap@%s", egA.Addr()),
@@ -450,11 +450,11 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-c"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv1.URL+"/sub1", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://rm-eau:rm-eap@%s", egA.Addr()),
@@ -505,7 +505,7 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv2.URL+"/sub2", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://rm-eau:rm-eap@%s", egA.Addr()))
@@ -642,7 +642,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub-valid", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://inv-e1u:inv-e1p@%s", eg1.Addr()))
@@ -705,7 +705,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: %d
-    egress: "hotreload-bad-user:hotreload-bad-pass-999@127.0.0.1:31001"
+    exit_proxy: "hotreload-bad-user:hotreload-bad-pass-999@127.0.0.1:31001"
     country: "US"
 `, slotPorts[0])
 	writeConfigAtomic(t, cfgPath, cfgInvalid)

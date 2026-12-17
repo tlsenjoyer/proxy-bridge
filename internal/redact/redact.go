@@ -13,18 +13,18 @@ import (
 const Placeholder = "[REDACTED]"
 
 var (
-	urlUserInfoRe   = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@"'` + "`" + `]+):([^@\s"'` + "`" + `]+)@`)
-	schemelessAtRe  = regexp.MustCompile(`([A-Za-z0-9._-]+):([^@\s/"'` + "`" + `]+)@((?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):\d+)`)
-	hostPortAuthRe  = regexp.MustCompile(`((?:socks5|http|https)://(?:\[[^\]]+\]|[^/\s:@"'` + "`" + `]+):\d+):([^:\s"'` + "`" + `]+):([^\s"'` + "`" + `]+)`)
-	bearerTokenRe   = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
-	jsonSecretKVRe  = regexp.MustCompile(`(?i)("?(?:password|secret|token)"?\s*:\s*")([^"]+)(")`)
+	urlUserInfoRe  = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)([^/\s:@"'` + "`" + `]+):([^@\s"'` + "`" + `]+)@`)
+	schemelessAtRe = regexp.MustCompile(`([A-Za-z0-9._-]+):([^@\s/"'` + "`" + `]+)@((?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9._-]+):\d+)`)
+	hostPortAuthRe = regexp.MustCompile(`((?:socks5|http|https)://(?:\[[^\]]+\]|[^/\s:@"'` + "`" + `]+):\d+):([^:\s"'` + "`" + `]+):([^\s"'` + "`" + `]+)`)
+	bearerTokenRe  = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+`)
+	jsonSecretKVRe = regexp.MustCompile(`(?i)("?(?:password|secret|token)"?\s*:\s*")([^"]+)(")`)
 )
 
 var commonWords = map[string]struct{}{
 	"user": {}, "pass": {}, "password": {}, "secret": {}, "token": {},
 	"admin": {}, "root": {}, "test": {}, "http": {}, "https": {},
 	"socks5": {}, "true": {}, "false": {}, "none": {}, "open": {},
-	"port": {}, "slot": {}, "bridge": {}, "egress": {}, "proxy": {},
+	"port": {}, "slot": {}, "bridge": {}, "exit_proxy": {}, "proxy": {},
 	"country": {}, "status": {}, "sub": {}, "url": {}, "localhost": {},
 }
 
@@ -156,8 +156,8 @@ func (r *Redactor) AddURL(rawURL string) {
 	}
 }
 
-// AddEgress extracts and registers credentials and full raw strings from a proxy string.
-func (r *Redactor) AddEgress(raw string) {
+// AddExitProxy extracts and registers credentials and full raw strings from a proxy string.
+func (r *Redactor) AddExitProxy(raw string) {
 	if r == nil {
 		return
 	}
@@ -253,8 +253,8 @@ func (r *Redactor) AddFromRawYAML(data []byte) {
 		switch key {
 		case "url":
 			r.AddURL(val)
-		case "egress":
-			r.AddEgress(val)
+		case "exit_proxy":
+			r.AddExitProxy(val)
 		case "username", "password", "secret", "token", "uuid", "psk":
 			r.AddCredential(val)
 		}

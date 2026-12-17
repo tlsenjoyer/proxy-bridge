@@ -61,16 +61,16 @@ func (f *fakeGateBackend) Gate(slotName string) (bool, bool) {
 
 func TestDiffSlotsClassification(t *testing.T) {
 	oldSlots := []config.SlotConfig{
-		{Name: "slot-a", Port: 21001, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
-		{Name: "slot-b", Port: 21002, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31002}},
-		{Name: "slot-c", Port: 21003, Country: "DE", ParsedEgress: config.EgressProxy{Scheme: "http", Host: "127.0.0.1", Port: 31003}},
-		{Name: "slot-rm", Port: 21004, Country: "NL", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31004}},
+		{Name: "slot-a", Port: 21001, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
+		{Name: "slot-b", Port: 21002, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31002}},
+		{Name: "slot-c", Port: 21003, Country: "DE", ParsedExitProxy: config.ExitProxy{Scheme: "http", Host: "127.0.0.1", Port: 31003}},
+		{Name: "slot-rm", Port: 21004, Country: "NL", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31004}},
 	}
 	newSlots := []config.SlotConfig{
-		{Name: "slot-a", Port: 21001, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
-		{Name: "slot-b", Port: 21002, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 32002}}, // egress changed
-		{Name: "slot-c", Port: 21003, Country: "FR", ParsedEgress: config.EgressProxy{Scheme: "http", Host: "127.0.0.1", Port: 31003}},   // country changed
-		{Name: "slot-add", Port: 21005, Country: "GB", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31005}},
+		{Name: "slot-a", Port: 21001, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
+		{Name: "slot-b", Port: 21002, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 32002}}, // exit changed
+		{Name: "slot-c", Port: 21003, Country: "FR", ParsedExitProxy: config.ExitProxy{Scheme: "http", Host: "127.0.0.1", Port: 31003}},   // country changed
+		{Name: "slot-add", Port: 21005, Country: "GB", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31005}},
 	}
 
 	diff := diffSlots(oldSlots, newSlots)
@@ -136,9 +136,9 @@ func TestGateControllerStopsModifiedSlotAndPreventsStaleUnlock(t *testing.T) {
 			Services: []string{geo1.URL() + "/g1", geo2.URL() + "/g2"},
 		},
 		Slots: []config.SlotConfig{
-			{Name: "slot-a", Port: 21001, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
-			{Name: "slot-b", Port: 21002, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31002}},
-			{Name: "slot-rm", Port: 21003, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31003}},
+			{Name: "slot-a", Port: 21001, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
+			{Name: "slot-b", Port: 21002, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31002}},
+			{Name: "slot-rm", Port: 21003, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31003}},
 		},
 	}
 
@@ -182,9 +182,9 @@ func TestGateControllerStopsModifiedSlotAndPreventsStaleUnlock(t *testing.T) {
 			Services: []string{geo1.URL() + "/g1", geo2.URL() + "/g2"},
 		},
 		Slots: []config.SlotConfig{
-			{Name: "slot-a", Port: 21001, Country: "US", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
-			{Name: "slot-b", Port: 21002, Country: "DE", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 32002}},
-			{Name: "slot-add", Port: 21004, Country: "DE", ParsedEgress: config.EgressProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31004}},
+			{Name: "slot-a", Port: 21001, Country: "US", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31001}},
+			{Name: "slot-b", Port: 21002, Country: "DE", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 32002}},
+			{Name: "slot-add", Port: 21004, Country: "DE", ParsedExitProxy: config.ExitProxy{Scheme: "socks5", Host: "127.0.0.1", Port: 31004}},
 		},
 	}
 

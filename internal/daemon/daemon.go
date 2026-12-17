@@ -841,8 +841,8 @@ func registerConfigSecrets(r *redact.Redactor, cfg *config.Config) {
 	}
 	r.AddURL(cfg.Subscription.URL)
 	for _, sl := range cfg.Slots {
-		r.AddEgress(sl.Egress)
-		r.AddCredential(sl.ParsedEgress.Username, sl.ParsedEgress.Password)
+		r.AddExitProxy(sl.ExitProxy)
+		r.AddCredential(sl.ParsedExitProxy.Username, sl.ParsedExitProxy.Password)
 	}
 }
 

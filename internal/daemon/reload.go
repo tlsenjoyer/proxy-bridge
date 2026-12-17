@@ -62,6 +62,5 @@ func slotGateConfigEqual(a, b config.SlotConfig) bool {
 	return a.Name == b.Name &&
 		a.Port == b.Port &&
 		a.Country == b.Country &&
-		a.SkipCertVerify == b.SkipCertVerify &&
-		a.ParsedEgress == b.ParsedEgress
+		a.ParsedExitProxy == b.ParsedExitProxy
 }

@@ -33,13 +33,13 @@ type slotRunner struct {
 type SlotState struct {
 	Name            string              `json:"name"`
 	Port            int                 `json:"port"`
-	Egress          string              `json:"egress"`
+	ExitProxy       string              `json:"exit_proxy"`
 	ExpectedCountry string              `json:"expected_country"`
 	State           string              `json:"state"`
 	GateOpen        bool                `json:"gate_open"`
 	BlockReason     string              `json:"block_reason,omitempty"`
 	LastCheck       time.Time           `json:"last_check,omitempty"`
-	EgressIP        string              `json:"egress_ip,omitempty"`
+	ExitIP          string              `json:"exit_ip,omitempty"`
 	Services        []geo.ServiceResult `json:"services,omitempty"`
 }
 
@@ -112,7 +112,7 @@ func newCheckingSlotState(s config.SlotConfig) *SlotState {
 	return &SlotState{
 		Name:            s.Name,
 		Port:            s.Port,
-		Egress:          s.ParsedEgress.Redacted(),
+		ExitProxy:       s.ParsedExitProxy.Redacted(),
 		ExpectedCountry: s.Country,
 		State:           "checking",
 		GateOpen:        false,
@@ -358,7 +358,7 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		st.GateOpen = true
 		st.BlockReason = ""
 		st.LastCheck = now
-		st.EgressIP = dec.EgressIP
+		st.ExitIP = dec.ExitIP
 		st.Services = slices.Clone(dec.Results)
 		g.mu.Unlock()
 
@@ -369,7 +369,7 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 				Slot:            slot.Name,
 				ExpectedCountry: slot.Country,
 				Gate:            "open",
-				EgressIP:        dec.EgressIP,
+				ExitIP:          dec.ExitIP,
 				Services:        dec.Results,
 			}); err != nil && g.logOut != nil {
 				fmt.Fprintf(g.logOut, "warning: write proxy-bridge.log: %v\n", err)
@@ -406,7 +406,7 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 	st.GateOpen = false
 	st.BlockReason = reason
 	st.LastCheck = now
-	st.EgressIP = dec.EgressIP
+	st.ExitIP = dec.ExitIP
 	st.Services = slices.Clone(dec.Results)
 	g.mu.Unlock()
 
@@ -417,7 +417,7 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 			Slot:            slot.Name,
 			ExpectedCountry: slot.Country,
 			Gate:            "blocked",
-			EgressIP:        dec.EgressIP,
+			ExitIP:          dec.ExitIP,
 			Reason:          reason,
 			Services:        dec.Results,
 		}); err != nil && g.logOut != nil {
@@ -460,8 +460,8 @@ func (g *GateController) diagnoseFailureReason(ctx context.Context, slot config.
 		return "all bridges unavailable"
 	}
 
-	if _, delayErr := g.proc.TestProxyDelay(ctx, "egress-"+slot.Name, bridgeCheckURL, 3*time.Second); delayErr != nil {
-		return fmt.Sprintf("egress proxy %s failed over healthy bridge %q", slot.ParsedEgress.Redacted(), healthyBridge)
+	if _, delayErr := g.proc.TestProxyDelay(ctx, "exit-"+slot.Name, bridgeCheckURL, 3*time.Second); delayErr != nil {
+		return fmt.Sprintf("exit proxy %s failed over healthy bridge %q", slot.ParsedExitProxy.Redacted(), healthyBridge)
 	}
 	return dec.Reason
 }

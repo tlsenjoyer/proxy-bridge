@@ -28,10 +28,10 @@ type ServiceResult struct {
 
 // Decision is the result of applying the ADR 0003 country gate decision table.
 type Decision struct {
-	Allow    bool
-	Reason   string
-	EgressIP string
-	Results  []ServiceResult
+	Allow   bool
+	Reason  string
+	ExitIP  string
+	Results []ServiceResult
 }
 
 // ParseResponse extracts IP and normalized 2-letter ISO country code from a geo service JSON payload.
@@ -63,12 +63,12 @@ func ParseResponse(body []byte) (ip, country string, err error) {
 // Evaluate applies ADR 0003 rules to the results of two independent geo services.
 func Evaluate(expectedCountry string, results []ServiceResult) Decision {
 	expected := strings.ToUpper(strings.TrimSpace(expectedCountry))
-	var egressIP string
+	var exitIP string
 	determined := make([]string, 0, len(results))
 
 	for _, r := range results {
-		if egressIP == "" && r.IP != "" {
-			egressIP = r.IP
+		if exitIP == "" && r.IP != "" {
+			exitIP = r.IP
 		}
 		if r.Error == "" && r.Country != "" {
 			determined = append(determined, strings.ToUpper(strings.TrimSpace(r.Country)))
@@ -77,10 +77,10 @@ func Evaluate(expectedCountry string, results []ServiceResult) Decision {
 
 	if len(determined) == 0 {
 		return Decision{
-			Allow:    false,
-			Reason:   "no geo service determined country",
-			EgressIP: egressIP,
-			Results:  results,
+			Allow:   false,
+			Reason:  "no geo service determined country",
+			ExitIP:  exitIP,
+			Results: results,
 		}
 	}
 
@@ -97,17 +97,17 @@ func Evaluate(expectedCountry string, results []ServiceResult) Decision {
 			reason = fmt.Sprintf("geo services disagree (expected %s)", expected)
 		}
 		return Decision{
-			Allow:    false,
-			Reason:   reason,
-			EgressIP: egressIP,
-			Results:  results,
+			Allow:   false,
+			Reason:  reason,
+			ExitIP:  exitIP,
+			Results: results,
 		}
 	}
 
 	return Decision{
-		Allow:    true,
-		EgressIP: egressIP,
-		Results:  results,
+		Allow:   true,
+		ExitIP:  exitIP,
+		Results: results,
 	}
 }
 

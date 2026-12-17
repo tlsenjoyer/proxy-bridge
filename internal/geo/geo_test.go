@@ -223,8 +223,8 @@ func TestCheckSlotRoutesViaProbeProxyAndRedactsSecrets(t *testing.T) {
 	if strings.Contains(dec.Results[0].Service, "api-secret-tok") {
 		t.Fatalf("Service field leaked query token: %q", dec.Results[0].Service)
 	}
-	if dec.EgressIP != "203.0.113.42" {
-		t.Fatalf("EgressIP = %q, want 203.0.113.42", dec.EgressIP)
+	if dec.ExitIP != "203.0.113.42" {
+		t.Fatalf("ExitIP = %q, want 203.0.113.42", dec.ExitIP)
 	}
 	if proxyHits.Load() != 2 {
 		t.Fatalf("proxyHits = %d, want 2", proxyHits.Load())

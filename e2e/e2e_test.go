@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tlsenjoyer/proxy-bridge/internal/mihomo"
 	"github.com/tlsenjoyer/proxy-bridge/internal/testkit"
 )
 
@@ -117,7 +118,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "socks5://user:pass@127.0.0.1:31001"
+    exit_proxy: "socks5://user:pass@127.0.0.1:31001"
     country: "US"
 `
 	if err := os.WriteFile(validPath, []byte(validCfg), 0o600); err != nil {
@@ -139,7 +140,7 @@ subscription:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "baduser:badsecret999@127.0.0.1:31001"
+    exit_proxy: "baduser:badsecret999@127.0.0.1:31001"
     country: "US"
 `
 	if err := os.WriteFile(badPath, []byte(badCfg), 0o600); err != nil {
@@ -148,7 +149,7 @@ slots:
 
 	out, err = exec.Command(bin, "check", "--config", badPath).CombinedOutput()
 	if err == nil {
-		t.Fatalf("expected check to fail on schemeless egress, output:\n%s", string(out))
+		t.Fatalf("expected check to fail on schemeless exit, output:\n%s", string(out))
 	}
 	if strings.Contains(string(out), "badsecret999") || strings.Contains(string(out), "very-secret-sub-url") {
 		t.Fatalf("check error leaked secret: %s", string(out))
@@ -164,7 +165,7 @@ bridge_check:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "socks5://127.0.0.1:31001"
+    exit_proxy: "socks5://127.0.0.1:31001"
     country: "US"
 `
 	if err := os.WriteFile(badBridgeCheckPath, []byte(badBridgeCheckCfg), 0o600); err != nil {
@@ -184,7 +185,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "socks5://127.0.0.1:31001"
+    exit_proxy: "socks5://127.0.0.1:31001"
     country: "US"
 `
 	if err := os.WriteFile(badGeoPath, []byte(badGeoCfg), 0o600); err != nil {
@@ -229,7 +230,7 @@ func TestRunE2EProtocolsSchemesFormsLoopbackAndCounters(t *testing.T) {
 	defer bridge.Close()
 	bridgeHost, bridgePort := bridge.HostPort()
 
-	// 3. Local egress proxies (SOCKS5/HTTP/HTTPS, with and without auth)
+	// 3. Local exit proxies (SOCKS5/HTTP/HTTPS, with and without auth)
 	egSocksAuth, err := testkit.StartSOCKS5Proxy("s5u", "s5p")
 	if err != nil {
 		t.Fatal(err)
@@ -303,91 +304,87 @@ rules:
 	// 5. Config covering all 3 schemes (socks5, http, https) and all 3 forms
 	slotPorts := reserveFreeLoopbackPorts(t, 9)
 	type slotSpec struct {
-		name           string
-		port           int
-		egress         string
-		skipCertVerify bool
-		verifyCounter  func() (reqs int64, auth int64)
-		expectAuth     bool
+		name          string
+		port          int
+		exit          string
+		verifyCounter func() (reqs int64, auth int64)
+		expectAuth    bool
 	}
 	slots := []slotSpec{
 		{
-			name:   "s1-socks5-userat",
-			port:   slotPorts[0],
-			egress: fmt.Sprintf("socks5://s5u:s5p@%s", egSocksAuth.Addr()),
+			name: "s1-socks5-userat",
+			port: slotPorts[0],
+			exit: fmt.Sprintf("socks5://s5u:s5p@%s", egSocksAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egSocksAuth.ConnectCount.Load(), egSocksAuth.AuthCount.Load()
 			},
 			expectAuth: true,
 		},
 		{
-			name:   "s2-socks5-hostauth",
-			port:   slotPorts[1],
-			egress: fmt.Sprintf("socks5://%s:s5u:s5p", egSocksAuth.Addr()),
+			name: "s2-socks5-hostauth",
+			port: slotPorts[1],
+			exit: fmt.Sprintf("socks5://%s:s5u:s5p", egSocksAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egSocksAuth.ConnectCount.Load(), egSocksAuth.AuthCount.Load()
 			},
 			expectAuth: true,
 		},
 		{
-			name:   "s3-socks5-noauth",
-			port:   slotPorts[2],
-			egress: fmt.Sprintf("socks5://%s", egSocksNoAuth.Addr()),
+			name: "s3-socks5-noauth",
+			port: slotPorts[2],
+			exit: fmt.Sprintf("socks5://%s", egSocksNoAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egSocksNoAuth.ConnectCount.Load(), 0
 			},
 		},
 		{
-			name:   "s4-http-userat",
-			port:   slotPorts[3],
-			egress: fmt.Sprintf("http://hu:hp@%s", egHTTPAuth.Addr()),
+			name: "s4-http-userat",
+			port: slotPorts[3],
+			exit: fmt.Sprintf("http://hu:hp@%s", egHTTPAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egHTTPAuth.RequestCount.Load(), egHTTPAuth.AuthCount.Load()
 			},
 			expectAuth: true,
 		},
 		{
-			name:   "s5-http-hostauth",
-			port:   slotPorts[4],
-			egress: fmt.Sprintf("http://%s:hu:hp", egHTTPAuth.Addr()),
+			name: "s5-http-hostauth",
+			port: slotPorts[4],
+			exit: fmt.Sprintf("http://%s:hu:hp", egHTTPAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egHTTPAuth.RequestCount.Load(), egHTTPAuth.AuthCount.Load()
 			},
 			expectAuth: true,
 		},
 		{
-			name:   "s6-http-noauth",
-			port:   slotPorts[5],
-			egress: fmt.Sprintf("http://%s", egHTTPNoAuth.Addr()),
+			name: "s6-http-noauth",
+			port: slotPorts[5],
+			exit: fmt.Sprintf("http://%s", egHTTPNoAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egHTTPNoAuth.RequestCount.Load(), 0
 			},
 		},
 		{
-			name:           "s7-https-userat",
-			port:           slotPorts[6],
-			egress:         fmt.Sprintf("https://hsu:hsp@%s", egHTTPSAuth.Addr()),
-			skipCertVerify: true,
+			name: "s7-https-userat",
+			port: slotPorts[6],
+			exit: fmt.Sprintf("https://hsu:hsp@%s", egHTTPSAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egHTTPSAuth.RequestCount.Load(), egHTTPSAuth.AuthCount.Load()
 			},
 			expectAuth: true,
 		},
 		{
-			name:           "s8-https-hostauth",
-			port:           slotPorts[7],
-			egress:         fmt.Sprintf("https://%s:hsu:hsp", egHTTPSAuth.Addr()),
-			skipCertVerify: true,
+			name: "s8-https-hostauth",
+			port: slotPorts[7],
+			exit: fmt.Sprintf("https://%s:hsu:hsp", egHTTPSAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egHTTPSAuth.RequestCount.Load(), egHTTPSAuth.AuthCount.Load()
 			},
 			expectAuth: true,
 		},
 		{
-			name:           "s9-https-noauth",
-			port:           slotPorts[8],
-			egress:         fmt.Sprintf("https://%s", egHTTPSNoAuth.Addr()),
-			skipCertVerify: true,
+			name: "s9-https-noauth",
+			port: slotPorts[8],
+			exit: fmt.Sprintf("https://%s", egHTTPSNoAuth.Addr()),
 			verifyCounter: func() (int64, int64) {
 				return egHTTPSNoAuth.RequestCount.Load(), 0
 			},
@@ -398,10 +395,7 @@ rules:
 	cfgBuilder.WriteString(fmt.Sprintf("subscription:\n  url: %q\nbridges:\n  - \"bridge-main\"\nbridge_check:\n  url: %q\n  interval: \"1s\"\ncountry_check:\n  interval: \"5m\"\n  services:\n    - %q\n    - %q\nslots:\n",
 		subSrv.URL+"/sub-secret", healthSrv.URL+"/generate_204", geo1.URL()+"/g1", geo2.URL()+"/g2"))
 	for _, s := range slots {
-		cfgBuilder.WriteString(fmt.Sprintf("  - name: %q\n    port: %d\n    egress: %q\n    country: \"US\"\n", s.name, s.port, s.egress))
-		if s.skipCertVerify {
-			cfgBuilder.WriteString("    skip_cert_verify: true\n")
-		}
+		cfgBuilder.WriteString(fmt.Sprintf("  - name: %q\n    port: %d\n    exit_proxy: %q\n    country: \"US\"\n", s.name, s.port, s.exit))
 	}
 
 	workDir := t.TempDir()
@@ -425,6 +419,16 @@ rules:
 	// Intentionally omit --mihomo-bin and clear PROXY_BRIDGE_MIHOMO_BIN to verify sibling binary discovery.
 	cmd := exec.CommandContext(ctx, bin, "run", "--config", cfgPath, "--state-dir", stateDir)
 	cmd.Env = filterOutEnv(os.Environ(), "PROXY_BRIDGE_MIHOMO_BIN")
+	// https exit proxies use a self-signed certificate: trust it explicitly instead of disabling verification.
+	caPEM, err := testkit.LoopbackCertPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPath := filepath.Join(workDir, "test-ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(cmd.Env, mihomo.EnvTrustedCAFile+"="+caPath)
 	outBuf := &syncBuffer{}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
@@ -502,22 +506,22 @@ rules:
 			t.Fatalf("slot %s SOCKS5 unexpected response: status=%d body=%q", s.name, s5Resp.StatusCode, string(s5Body))
 		}
 
-		// C. Verify traffic path: client -> slot -> bridge -> egress -> target
+		// C. Verify traffic path: client -> slot -> bridge -> exit -> target
 		if bridge.ConnectCount.Load() < bridgeBefore+2 {
 			t.Fatalf("slot %s did not route both protocols through bridge (before=%d after=%d)",
 				s.name, bridgeBefore, bridge.ConnectCount.Load())
 		}
 		egReqsAfter, egAuthAfter := s.verifyCounter()
 		if egReqsAfter < egReqsBefore+2 {
-			t.Fatalf("slot %s did not route both protocols through its egress (before=%d after=%d)",
+			t.Fatalf("slot %s did not route both protocols through its exit (before=%d after=%d)",
 				s.name, egReqsBefore, egReqsAfter)
 		}
 		if s.expectAuth && egAuthAfter < egAuthBefore+2 {
-			t.Fatalf("slot %s egress did not authenticate both requests (before=%d after=%d)",
+			t.Fatalf("slot %s exit did not authenticate both requests (before=%d after=%d)",
 				s.name, egAuthBefore, egAuthAfter)
 		}
 		if i != 5 && egHTTPNoAuth.RequestCount.Load() != otherHTTPBefore {
-			t.Fatalf("slot %s leaked traffic to unrelated egress egHTTPNoAuth", s.name)
+			t.Fatalf("slot %s leaked traffic to unrelated exit egHTTPNoAuth", s.name)
 		}
 		if targetHits.Load() < targetBefore+2 {
 			t.Fatalf("slot %s did not reach target twice", s.name)
@@ -543,7 +547,7 @@ rules:
 		t.Fatalf("mihomo.yaml did not enforce strict loopback binding:\n%s", mihomoYAML)
 	}
 
-	// Verify logs contain neither egress passwords nor subscription URL
+	// Verify logs contain neither exit passwords nor subscription URL
 	logs := outBuf.String()
 	for _, secret := range []string{"s5p", "hsp", "bridgep", "sub-secret"} {
 		if strings.Contains(logs, secret) {
@@ -587,7 +591,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: 21099
-    egress: "socks5://127.0.0.1:31099"
+    exit_proxy: "socks5://127.0.0.1:31099"
     country: "US"
 `, subSrv.URL+"/top-secret-subscription-path")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
@@ -652,7 +656,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: %d
-    egress: "socks5://127.0.0.1:31080"
+    exit_proxy: "socks5://127.0.0.1:31080"
     country: "US"
 `, subSrv.URL, ports[0])
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
@@ -712,14 +716,14 @@ func TestBridgeFailoverOrderAndConfigurableBridgeCheck(t *testing.T) {
 	}
 	defer bridge3.Close()
 
-	// Two independent egress proxies for two slots
+	// Two independent exit proxies for two slots
 	eg1, err := testkit.StartSOCKS5Proxy("e1u", "e1p")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer eg1.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg2, err := testkit.StartHTTPProxy("e2u", "e2p", false)
 	if err != nil {
 		t.Fatal(err)
@@ -788,11 +792,11 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-2"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "DE"
 `, subSrv.URL+"/sub", healthSrv.URL+"/custom-bridge-health",
 		geo1.URL()+"/g1", geo2.URL()+"/g2",
@@ -838,7 +842,7 @@ slots:
 		return err1 == nil && code1 == http.StatusOK && err2 == nil && code2 == http.StatusOK
 	}, fmt.Sprintf("expected both slots to fail over to bridge2; logs:\n%s", logs.String()))
 
-	// Verify SOCKS5 client protocol on both slots also uses bridge2 and respective egresses
+	// Verify SOCKS5 client protocol on both slots also uses bridge2 and respective exites
 	b2Mid := bridge2.ConnectCount.Load()
 	eg1Mid := eg1.ConnectCount.Load()
 	eg2Mid := eg2.RequestCount.Load()
@@ -853,7 +857,7 @@ slots:
 		t.Fatalf("expected both slots to route through bridge2 after failover (before=%d after=%d)", b2Mid, bridge2.ConnectCount.Load())
 	}
 	if eg1.ConnectCount.Load() <= eg1Mid || eg2.RequestCount.Load() <= eg2Mid {
-		t.Fatalf("expected each slot to route through its own egress (eg1 %d->%d, eg2 %d->%d)",
+		t.Fatalf("expected each slot to route through its own exit (eg1 %d->%d, eg2 %d->%d)",
 			eg1Mid, eg1.ConnectCount.Load(), eg2Mid, eg2.RequestCount.Load())
 	}
 	if bridge3.ConnectCount.Load() != 0 {
@@ -890,14 +894,14 @@ func TestAllBridgesDownAndZeroMatchingBridgesRejectWithoutDirectBypass(t *testin
 		}
 		defer bridge2.Close()
 
-		// Egress proxies remain directly reachable on 127.0.0.1 throughout the test.
+		// Exit proxies remain directly reachable on 127.0.0.1 throughout the test.
 		eg1, err := testkit.StartSOCKS5Proxy("e1u", "e1p")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer eg1.Close()
 
-		tracker := testkit.NewEgressTracker()
+		tracker := testkit.NewExitTracker()
 		eg2, err := testkit.StartHTTPProxy("e2u", "e2p", false)
 		if err != nil {
 			t.Fatal(err)
@@ -953,11 +957,11 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-2"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "DE"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
 			geo1.URL()+"/g1", geo2.URL()+"/g2",
@@ -1081,7 +1085,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", tc.bridgesYAML, healthSrv.URL+"/health",
 				geo1.URL()+"/g1", geo2.URL()+"/g2",
@@ -1129,11 +1133,11 @@ func TestUDPPolicyFullChainAllowedAndUnsupportedRejected(t *testing.T) {
 		}
 		defer bridgeUDP.Close()
 
-		egressUDP, err := testkit.StartSOCKS5ProxyWithUDP("eu", "ep", true)
+		exitUDP, err := testkit.StartSOCKS5ProxyWithUDP("eu", "ep", true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer egressUDP.Close()
+		defer exitUDP.Close()
 
 		bH, bP := bridgeUDP.HostPort()
 		subYAML := fmt.Sprintf(`
@@ -1173,11 +1177,11 @@ country_check:
 slots:
   - name: "slot-udp"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
 			geo1.URL()+"/g1", geo2.URL()+"/g2",
-			slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", egressUDP.Addr()))
+			slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", exitUDP.Addr()))
 
 		stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
 		waitSlotsUnlocked(t, stateDir, []string{"slot-udp"}, logs)
@@ -1190,13 +1194,13 @@ slots:
 		if string(got) != "ECHO:hello-udp-ok" {
 			t.Fatalf("UDP echo mismatch: got %q, want %q", string(got), "ECHO:hello-udp-ok")
 		}
-		if bridgeUDP.UDPCount.Load() < 1 || egressUDP.UDPCount.Load() < 1 || udpTarget.PacketCount.Load() != 1 {
-			t.Fatalf("expected UDP to traverse full chain (bridge->egress->target), got bridge=%d egress=%d target=%d",
-				bridgeUDP.UDPCount.Load(), egressUDP.UDPCount.Load(), udpTarget.PacketCount.Load())
+		if bridgeUDP.UDPCount.Load() < 1 || exitUDP.UDPCount.Load() < 1 || udpTarget.PacketCount.Load() != 1 {
+			t.Fatalf("expected UDP to traverse full chain (bridge->exit->target), got bridge=%d exit=%d target=%d",
+				bridgeUDP.UDPCount.Load(), exitUDP.UDPCount.Load(), udpTarget.PacketCount.Load())
 		}
 	})
 
-	t.Run("HTTP egress rejects UDP without direct bypass", func(t *testing.T) {
+	t.Run("HTTP exit rejects UDP without direct bypass", func(t *testing.T) {
 		udpTarget, err := testkit.StartUDPEchoServer()
 		if err != nil {
 			t.Fatal(err)
@@ -1215,11 +1219,11 @@ slots:
 		}
 		defer bridgeUDP.Close()
 
-		egressHTTP, err := testkit.StartHTTPProxy("hu", "hp", false)
+		exitHTTP, err := testkit.StartHTTPProxy("hu", "hp", false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer egressHTTP.Close()
+		defer exitHTTP.Close()
 
 		bH, bP := bridgeUDP.HostPort()
 		subYAML := fmt.Sprintf(`
@@ -1257,23 +1261,23 @@ country_check:
     - %q
     - %q
 slots:
-  - name: "slot-http-egress"
+  - name: "slot-http-exit"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
 			geo1.URL()+"/g1", geo2.URL()+"/g2",
-			slotPorts[0], fmt.Sprintf("http://hu:hp@%s", egressHTTP.Addr()))
+			slotPorts[0], fmt.Sprintf("http://hu:hp@%s", exitHTTP.Addr()))
 
 		stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
-		waitSlotsUnlocked(t, stateDir, []string{"slot-http-egress"}, logs)
+		waitSlotsUnlocked(t, stateDir, []string{"slot-http-exit"}, logs)
 		slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
 
 		if resp, err := testkit.UDPEchoThroughSOCKS5(slotAddr, targetHost, targetPort, []byte("no-udp-http"), 800*time.Millisecond); err == nil {
-			t.Fatalf("expected UDP to be rejected for HTTP egress, got %q", string(resp))
+			t.Fatalf("expected UDP to be rejected for HTTP exit, got %q", string(resp))
 		}
 		if udpTarget.PacketCount.Load() != 0 || bridgeUDP.UDPCount.Load() != 0 {
-			t.Fatalf("expected zero UDP packets when HTTP egress lacks UDP support, got target=%d bridge=%d",
+			t.Fatalf("expected zero UDP packets when HTTP exit lacks UDP support, got target=%d bridge=%d",
 				udpTarget.PacketCount.Load(), bridgeUDP.UDPCount.Load())
 		}
 	})
@@ -1301,11 +1305,11 @@ slots:
 				}
 				defer bridgeNoUDP.Close()
 
-				egressUDP, err := testkit.StartSOCKS5ProxyWithUDP("eu", "ep", true)
+				exitUDP, err := testkit.StartSOCKS5ProxyWithUDP("eu", "ep", true)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer egressUDP.Close()
+				defer exitUDP.Close()
 
 				bH, bP := bridgeNoUDP.HostPort()
 				subYAML := fmt.Sprintf(`
@@ -1345,11 +1349,11 @@ country_check:
 slots:
   - name: "slot-noudp-bridge"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
 					geo1.URL()+"/g1", geo2.URL()+"/g2",
-					slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", egressUDP.Addr()))
+					slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", exitUDP.Addr()))
 
 				stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
 				waitSlotsUnlocked(t, stateDir, []string{"slot-noudp-bridge"}, logs)
@@ -1358,9 +1362,9 @@ slots:
 				if resp, err := testkit.UDPEchoThroughSOCKS5(slotAddr, targetHost, targetPort, []byte("no-udp-bridge"), 800*time.Millisecond); err == nil {
 					t.Fatalf("expected UDP to be rejected when bridge lacks UDP support, got %q", string(resp))
 				}
-				if udpTarget.PacketCount.Load() != 0 || egressUDP.UDPCount.Load() != 0 || bridgeNoUDP.UDPCount.Load() != 0 {
-					t.Fatalf("expected zero UDP packets when bridge lacks UDP support, got target=%d egress=%d bridge=%d",
-						udpTarget.PacketCount.Load(), egressUDP.UDPCount.Load(), bridgeNoUDP.UDPCount.Load())
+				if udpTarget.PacketCount.Load() != 0 || exitUDP.UDPCount.Load() != 0 || bridgeNoUDP.UDPCount.Load() != 0 {
+					t.Fatalf("expected zero UDP packets when bridge lacks UDP support, got target=%d exit=%d bridge=%d",
+						udpTarget.PacketCount.Load(), exitUDP.UDPCount.Load(), bridgeNoUDP.UDPCount.Load())
 				}
 			})
 		}

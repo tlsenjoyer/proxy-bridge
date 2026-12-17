@@ -22,7 +22,7 @@ func TestBuildConfigOrderedBridgesZeroDirectAndUDPPolicy(t *testing.T) {
 				Name:    "s1",
 				Port:    21001,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme: "socks5",
 					Host:   "127.0.0.1",
 					Port:   31001,
@@ -32,18 +32,17 @@ func TestBuildConfigOrderedBridgesZeroDirectAndUDPPolicy(t *testing.T) {
 				Name:    "s2",
 				Port:    21002,
 				Country: "DE",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme: "http",
 					Host:   "127.0.0.1",
 					Port:   31002,
 				},
 			},
 			{
-				Name:           "s3",
-				Port:           21003,
-				Country:        "NL",
-				SkipCertVerify: true,
-				ParsedEgress: config.EgressProxy{
+				Name:    "s3",
+				Port:    21003,
+				Country: "NL",
+				ParsedExitProxy: config.ExitProxy{
 					Scheme: "https",
 					Host:   "127.0.0.1",
 					Port:   31003,
@@ -128,24 +127,24 @@ func TestBuildConfigOrderedBridgesZeroDirectAndUDPPolicy(t *testing.T) {
 		t.Fatalf("bridges order = %v, want [b-second b-first]", bg.Proxies)
 	}
 
-	// Verify gate-<slot> groups have REJECT at index 0 followed by egress-<slot>.
+	// Verify gate-<slot> groups have REJECT at index 0 followed by exit-<slot>.
 	for i, s := range cfg.Slots {
 		gate := parsed.ProxyGroups[i+1]
 		wantName := "gate-" + s.Name
-		wantEgress := "egress-" + s.Name
+		wantExit := "exit-" + s.Name
 		if gate.Name != wantName || gate.Type != "select" {
 			t.Fatalf("gate group[%d] = %+v, want name=%s type=select", i, gate, wantName)
 		}
-		if len(gate.Proxies) != 2 || gate.Proxies[0] != "REJECT" || gate.Proxies[1] != wantEgress {
-			t.Fatalf("gate %s proxies = %v, want [REJECT %s]", wantName, gate.Proxies, wantEgress)
+		if len(gate.Proxies) != 2 || gate.Proxies[0] != "REJECT" || gate.Proxies[1] != wantExit {
+			t.Fatalf("gate %s proxies = %v, want [REJECT %s]", wantName, gate.Proxies, wantExit)
 		}
 	}
 
 	// Verify rules order: IN-USER probe rules first, then IN-NAME slot rules, then MATCH,REJECT.
 	wantRules := []string{
-		"IN-USER,probe-s1,egress-s1",
-		"IN-USER,probe-s2,egress-s2",
-		"IN-USER,probe-s3,egress-s3",
+		"IN-USER,probe-s1,exit-s1",
+		"IN-USER,probe-s2,exit-s2",
+		"IN-USER,probe-s3,exit-s3",
 		"IN-NAME,slot-s1,gate-s1",
 		"IN-NAME,slot-s2,gate-s2",
 		"IN-NAME,slot-s3,gate-s3",
@@ -161,14 +160,14 @@ func TestBuildConfigOrderedBridgesZeroDirectAndUDPPolicy(t *testing.T) {
 		byName[name] = p
 	}
 
-	if byName["egress-s1"]["dialer-proxy"] != "bridges" || byName["egress-s1"]["udp"] != true {
-		t.Fatalf("egress-s1 unexpected: %+v", byName["egress-s1"])
+	if byName["exit-s1"]["dialer-proxy"] != "bridges" || byName["exit-s1"]["udp"] != true {
+		t.Fatalf("exit-s1 unexpected: %+v", byName["exit-s1"])
 	}
-	if byName["egress-s2"]["dialer-proxy"] != "bridges" || byName["egress-s2"]["udp"] != false {
-		t.Fatalf("egress-s2 unexpected: %+v", byName["egress-s2"])
+	if byName["exit-s2"]["dialer-proxy"] != "bridges" || byName["exit-s2"]["udp"] != false {
+		t.Fatalf("exit-s2 unexpected: %+v", byName["exit-s2"])
 	}
-	if byName["egress-s3"]["dialer-proxy"] != "bridges" || byName["egress-s3"]["udp"] != false {
-		t.Fatalf("egress-s3 unexpected: %+v", byName["egress-s3"])
+	if byName["exit-s3"]["dialer-proxy"] != "bridges" || byName["exit-s3"]["udp"] != false {
+		t.Fatalf("exit-s3 unexpected: %+v", byName["exit-s3"])
 	}
 }
 
@@ -183,7 +182,7 @@ func TestBuildConfigZeroBridgesRoutesToRejectAndKeepsDialerProxy(t *testing.T) {
 				Name:    "s1",
 				Port:    21001,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme: "socks5",
 					Host:   "127.0.0.1",
 					Port:   31001,
@@ -218,6 +217,6 @@ func TestBuildConfigZeroBridgesRoutesToRejectAndKeepsDialerProxy(t *testing.T) {
 		t.Fatalf("expected gate-s1 starting with REJECT, got %+v", parsed.ProxyGroups[1])
 	}
 	if len(parsed.Proxies) != 1 || parsed.Proxies[0]["dialer-proxy"] != "bridges" {
-		t.Fatalf("expected egress proxy to retain dialer-proxy=bridges, got %+v", parsed.Proxies)
+		t.Fatalf("expected exit proxy to retain dialer-proxy=bridges, got %+v", parsed.Proxies)
 	}
 }

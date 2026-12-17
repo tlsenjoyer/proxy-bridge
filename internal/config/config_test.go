@@ -9,7 +9,7 @@ import (
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 )
 
-func TestParseEgressAllSchemesAndForms(t *testing.T) {
+func TestParseExitProxyAllSchemesAndForms(t *testing.T) {
 	cases := []struct {
 		name     string
 		raw      string
@@ -108,9 +108,9 @@ func TestParseEgressAllSchemesAndForms(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := config.ParseEgress(tc.raw)
+			got, err := config.ParseExitProxy(tc.raw)
 			if err != nil {
-				t.Fatalf("ParseEgress(%q) error: %v", tc.raw, err)
+				t.Fatalf("ParseExitProxy(%q) error: %v", tc.raw, err)
 			}
 			if got.Scheme != tc.scheme || got.Host != tc.host || got.Port != tc.port ||
 				got.Username != tc.username || got.Password != tc.password {
@@ -123,7 +123,7 @@ func TestParseEgressAllSchemesAndForms(t *testing.T) {
 	}
 }
 
-func TestParseEgressRejectsInvalidAndDoesNotLeakSecrets(t *testing.T) {
+func TestParseExitProxyRejectsInvalidAndDoesNotLeakSecrets(t *testing.T) {
 	badInputs := []struct {
 		name   string
 		raw    string
@@ -140,7 +140,7 @@ func TestParseEgressRejectsInvalidAndDoesNotLeakSecrets(t *testing.T) {
 
 	for _, tc := range badInputs {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := config.ParseEgress(tc.raw)
+			_, err := config.ParseExitProxy(tc.raw)
 			if err == nil {
 				t.Fatalf("expected error for %s", tc.name)
 			}
@@ -161,11 +161,11 @@ bridges:
 slots:
   - name: "slot-1"
     port: 20001
-    egress: "socks5://u1:p1@127.0.0.1:30001"
+    exit_proxy: "socks5://u1:p1@127.0.0.1:30001"
     country: "us"
   - name: "slot-2"
     port: 20002
-    egress: "http://127.0.0.1:30002:u2:p2"
+    exit_proxy: "http://127.0.0.1:30002:u2:p2"
     country: "DE"
 `
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -211,7 +211,7 @@ bridge_check:
 slots:
   - name: "slot-1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `
 	customCfg, err := config.Parse([]byte(customBridgeCheckYAML))
@@ -238,11 +238,11 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
   - name: "s2"
     port: 20001
-    egress: "socks5://127.0.0.1:30002"
+    exit_proxy: "socks5://127.0.0.1:30002"
     country: "DE"
 `,
 		},
@@ -254,11 +254,11 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
   - name: "s1"
     port: 20002
-    egress: "socks5://127.0.0.1:30002"
+    exit_proxy: "socks5://127.0.0.1:30002"
     country: "DE"
 `,
 		},
@@ -268,7 +268,7 @@ slots:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -280,18 +280,18 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
 `,
 		},
 		{
-			name: "schemeless egress does not leak password",
+			name: "schemeless exit does not leak password",
 			yaml: `
 subscription:
   url: "https://sub.example.com/supersecret-sub"
 slots:
   - name: "s1"
     port: 20001
-    egress: "myuser:mypassword99@127.0.0.1:30001"
+    exit_proxy: "myuser:mypassword99@127.0.0.1:30001"
     country: "US"
 `,
 			noLeakStr: "mypassword99",
@@ -304,7 +304,7 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 			noLeakStr: "supersecret-sub",
@@ -319,7 +319,7 @@ bridge_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -333,7 +333,7 @@ bridge_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -347,7 +347,7 @@ bridge_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -361,7 +361,7 @@ bridges:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -375,7 +375,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -389,7 +389,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -403,7 +403,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -418,7 +418,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -435,7 +435,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -451,7 +451,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 			noLeakStr: "geo-secret-pw",
@@ -468,7 +468,7 @@ country_check:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -481,7 +481,7 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -494,7 +494,7 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},
@@ -507,7 +507,7 @@ subscription:
 slots:
   - name: "s1"
     port: 20001
-    egress: "socks5://127.0.0.1:30001"
+    exit_proxy: "socks5://127.0.0.1:30001"
     country: "US"
 `,
 		},

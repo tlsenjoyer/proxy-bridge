@@ -139,16 +139,15 @@ func (c *CountryCheckConfig) UnmarshalYAML(value *yaml.Node) error {
 
 // SlotConfig defines a persistent local proxy slot for a browser profile.
 type SlotConfig struct {
-	Name           string      `yaml:"name"`
-	Port           int         `yaml:"port"`
-	Egress         string      `yaml:"egress"`
-	Country        string      `yaml:"country"`
-	SkipCertVerify bool        `yaml:"skip_cert_verify"`
-	ParsedEgress   EgressProxy `yaml:"-"`
+	Name            string    `yaml:"name"`
+	Port            int       `yaml:"port"`
+	ExitProxy       string    `yaml:"exit_proxy"`
+	Country         string    `yaml:"country"`
+	ParsedExitProxy ExitProxy `yaml:"-"`
 }
 
-// EgressProxy holds the parsed components of an egress proxy string.
-type EgressProxy struct {
+// ExitProxy holds the parsed components of an exit proxy string.
+type ExitProxy struct {
 	Scheme   string
 	Host     string
 	Port     int
@@ -157,7 +156,7 @@ type EgressProxy struct {
 }
 
 // Redacted returns the scheme, host, and port without credentials.
-func (e EgressProxy) Redacted() string {
+func (e ExitProxy) Redacted() string {
 	return fmt.Sprintf("%s://%s:%d", e.Scheme, e.Host, e.Port)
 }
 
@@ -281,11 +280,11 @@ func (c *Config) validateAndNormalize() error {
 		}
 		seenPorts[slot.Port] = slot.Name
 
-		parsed, err := ParseEgress(slot.Egress)
+		parsed, err := ParseExitProxy(slot.ExitProxy)
 		if err != nil {
-			return fmt.Errorf("slot %q egress: %w", slot.Name, err)
+			return fmt.Errorf("slot %q exit: %w", slot.Name, err)
 		}
-		slot.ParsedEgress = parsed
+		slot.ParsedExitProxy = parsed
 
 		slot.Country = strings.ToUpper(strings.TrimSpace(slot.Country))
 		if slot.Country == "" {
@@ -329,30 +328,30 @@ func validateHTTPURL(raw, field string, redactURL bool) error {
 	return nil
 }
 
-// ParseEgress parses a residential proxy string with required scheme (socks5, http, https)
+// ParseExitProxy parses a residential proxy string with required scheme (socks5, http, https)
 // and one of: login:pass@host:port, host:port:login:pass, or host:port.
 // Validation errors never include credentials or the raw input string.
-func ParseEgress(raw string) (EgressProxy, error) {
+func ParseExitProxy(raw string) (ExitProxy, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return EgressProxy{}, errors.New("egress proxy is required")
+		return ExitProxy{}, errors.New("exit proxy is required")
 	}
 
 	idx := strings.Index(trimmed, "://")
 	if idx < 0 {
-		return EgressProxy{}, errors.New("egress proxy must include a scheme (socks5://, http://, or https://)")
+		return ExitProxy{}, errors.New("exit proxy must include a scheme (socks5://, http://, or https://)")
 	}
 
 	scheme := strings.ToLower(trimmed[:idx])
 	switch scheme {
 	case "socks5", "http", "https":
 	default:
-		return EgressProxy{}, fmt.Errorf("unsupported egress scheme %q (allowed: socks5, http, https)", scheme)
+		return ExitProxy{}, fmt.Errorf("unsupported exit scheme %q (allowed: socks5, http, https)", scheme)
 	}
 
 	rest := trimmed[idx+3:]
 	if rest == "" {
-		return EgressProxy{}, errors.New("egress proxy address is required")
+		return ExitProxy{}, errors.New("exit proxy address is required")
 	}
 
 	var host, portStr, username, password string
@@ -364,14 +363,14 @@ func ParseEgress(raw string) (EgressProxy, error) {
 				authPart := rest[:at]
 				colon := strings.Index(authPart, ":")
 				if colon < 0 {
-					return EgressProxy{}, errors.New("egress proxy credentials must be in login:pass format")
+					return ExitProxy{}, errors.New("exit proxy credentials must be in login:pass format")
 				}
 				username = authPart[:colon]
 				password = authPart[colon+1:]
 				if username == "" {
-					return EgressProxy{}, errors.New("egress proxy username must not be empty")
+					return ExitProxy{}, errors.New("exit proxy username must not be empty")
 				}
-				return EgressProxy{
+				return ExitProxy{
 					Scheme:   scheme,
 					Host:     h,
 					Port:     p,
@@ -385,15 +384,15 @@ func ParseEgress(raw string) (EgressProxy, error) {
 	var err error
 	host, portStr, username, password, err = splitHostPortOrAuth(rest)
 	if err != nil {
-		return EgressProxy{}, err
+		return ExitProxy{}, err
 	}
 
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		return EgressProxy{}, errors.New("egress proxy port must be between 1 and 65535")
+		return ExitProxy{}, errors.New("exit proxy port must be between 1 and 65535")
 	}
 
-	return EgressProxy{
+	return ExitProxy{
 		Scheme:   scheme,
 		Host:     host,
 		Port:     port,
@@ -404,11 +403,11 @@ func ParseEgress(raw string) (EgressProxy, error) {
 
 func splitValidHostPort(addr string) (string, string, error) {
 	if strings.ContainsAny(addr, "/?# \t\r\n") {
-		return "", "", errors.New("egress proxy host:port contains invalid characters")
+		return "", "", errors.New("exit proxy host:port contains invalid characters")
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil || host == "" || portStr == "" {
-		return "", "", errors.New("egress proxy address must be host:port")
+		return "", "", errors.New("exit proxy address must be host:port")
 	}
 	return host, portStr, nil
 }
@@ -417,12 +416,12 @@ func splitHostPortOrAuth(rest string) (host, portStr, username, password string,
 	if strings.HasPrefix(rest, "[") {
 		closeIdx := strings.Index(rest, "]")
 		if closeIdx < 0 {
-			return "", "", "", "", errors.New("invalid bracketed host in egress proxy")
+			return "", "", "", "", errors.New("invalid bracketed host in exit proxy")
 		}
 		host = rest[1:closeIdx]
 		after := rest[closeIdx+1:]
 		if !strings.HasPrefix(after, ":") {
-			return "", "", "", "", errors.New("egress proxy address must include :port")
+			return "", "", "", "", errors.New("exit proxy address must include :port")
 		}
 		parts := strings.SplitN(after[1:], ":", 3)
 		switch len(parts) {
@@ -431,10 +430,10 @@ func splitHostPortOrAuth(rest string) (host, portStr, username, password string,
 		case 3:
 			portStr, username, password = parts[0], parts[1], parts[2]
 			if username == "" {
-				return "", "", "", "", errors.New("egress proxy username must not be empty")
+				return "", "", "", "", errors.New("exit proxy username must not be empty")
 			}
 		default:
-			return "", "", "", "", errors.New("egress proxy must be host:port or host:port:login:pass")
+			return "", "", "", "", errors.New("exit proxy must be host:port or host:port:login:pass")
 		}
 	} else {
 		parts := strings.SplitN(rest, ":", 4)
@@ -444,14 +443,14 @@ func splitHostPortOrAuth(rest string) (host, portStr, username, password string,
 		case 4:
 			host, portStr, username, password = parts[0], parts[1], parts[2], parts[3]
 			if username == "" {
-				return "", "", "", "", errors.New("egress proxy username must not be empty")
+				return "", "", "", "", errors.New("exit proxy username must not be empty")
 			}
 		default:
-			return "", "", "", "", errors.New("egress proxy must be host:port or host:port:login:pass")
+			return "", "", "", "", errors.New("exit proxy must be host:port or host:port:login:pass")
 		}
 	}
 	if host == "" || strings.ContainsAny(host, "/?# \t\r\n") || strings.ContainsAny(portStr, "/?# \t\r\n") {
-		return "", "", "", "", errors.New("egress proxy host:port is invalid")
+		return "", "", "", "", errors.New("exit proxy host:port is invalid")
 	}
 	return host, portStr, username, password, nil
 }

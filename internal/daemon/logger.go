@@ -20,7 +20,7 @@ type SlotLogEvent struct {
 	Slot            string              `json:"slot,omitempty"`
 	ExpectedCountry string              `json:"expected_country,omitempty"`
 	Gate            string              `json:"gate,omitempty"`
-	EgressIP        string              `json:"egress_ip,omitempty"`
+	ExitIP          string              `json:"exit_ip,omitempty"`
 	Reason          string              `json:"reason,omitempty"`
 	Services        []geo.ServiceResult `json:"services,omitempty"`
 }
@@ -60,7 +60,7 @@ func (l *EventLogger) LogSlotEvent(ev SlotLogEvent) error {
 	if l.redactor != nil {
 		ev.Reason = l.redactor.String(ev.Reason)
 		ev.Slot = l.redactor.String(ev.Slot)
-		ev.EgressIP = l.redactor.String(ev.EgressIP)
+		ev.ExitIP = l.redactor.String(ev.ExitIP)
 		for i := range ev.Services {
 			ev.Services[i].Service = l.redactor.String(ev.Services[i].Service)
 			ev.Services[i].Error = l.redactor.String(ev.Services[i].Error)

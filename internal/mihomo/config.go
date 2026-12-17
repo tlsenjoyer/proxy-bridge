@@ -7,11 +7,17 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"gopkg.in/yaml.v3"
 )
+
+// EnvTrustedCAFile is a test hook: path to a PEM file whose certificates Mihomo trusts in addition
+// to the system roots (rendered as Mihomo's "custom-certifactes"). It lets end-to-end tests use
+// self-signed https exit proxies without any user-facing option to disable certificate checks.
+const EnvTrustedCAFile = "PROXY_BRIDGE_TEST_CA_FILE"
 
 // ProbeConfig configures Mihomo's loopback-only internal-probe listener used for country checks.
 type ProbeConfig struct {
@@ -81,7 +87,7 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 
 	for _, slot := range cfg.Slots {
 		listenerName := "slot-" + slot.Name
-		egressName := "egress-" + slot.Name
+		exitName := "exit-" + slot.Name
 		gateName := "gate-" + slot.Name
 		probeUser := "probe-" + slot.Name
 
@@ -98,17 +104,17 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 			"password": probe.Secret,
 		})
 
-		egressNode := buildEgressProxy(egressName, slot)
-		proxies = append(proxies, egressNode)
+		exitNode := buildExitProxy(exitName, slot)
+		proxies = append(proxies, exitNode)
 
 		// REJECT must be index 0 so every slot starts blocked on cold start.
 		proxyGroups = append(proxyGroups, map[string]any{
 			"name":    gateName,
 			"type":    "select",
-			"proxies": []string{"REJECT", egressName},
+			"proxies": []string{"REJECT", exitName},
 		})
 
-		probeRules = append(probeRules, fmt.Sprintf("IN-USER,%s,%s", probeUser, egressName))
+		probeRules = append(probeRules, fmt.Sprintf("IN-USER,%s,%s", probeUser, exitName))
 		slotRules = append(slotRules, fmt.Sprintf("IN-NAME,%s,%s", listenerName, gateName))
 	}
 
@@ -143,6 +149,14 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 		"rules":        rules,
 	}
 
+	if caPath := os.Getenv(EnvTrustedCAFile); caPath != "" {
+		pem, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", EnvTrustedCAFile, err)
+		}
+		doc["custom-certifactes"] = []string{string(pem)}
+	}
+
 	out, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("marshal mihomo config: %w", err)
@@ -150,8 +164,8 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 	return out, nil
 }
 
-func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
-	eg := slot.ParsedEgress
+func buildExitProxy(name string, slot config.SlotConfig) map[string]any {
+	eg := slot.ParsedExitProxy
 	node := map[string]any{
 		"name":         name,
 		"server":       eg.Host,
@@ -170,9 +184,6 @@ func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
 		node["type"] = "http"
 		node["tls"] = true
 		node["udp"] = false
-		if slot.SkipCertVerify {
-			node["skip-cert-verify"] = true
-		}
 	}
 
 	if eg.Username != "" {

@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -28,7 +29,7 @@ type SOCKS5Proxy struct {
 	Password  string
 	EnableUDP bool
 	Label     string
-	Tracker   *EgressTracker
+	Tracker   *ExitTracker
 
 	ln           net.Listener
 	ConnectCount atomic.Int64
@@ -412,7 +413,7 @@ type HTTPProxy struct {
 	Username string
 	Password string
 	Label    string
-	Tracker  *EgressTracker
+	Tracker  *ExitTracker
 
 	ln           net.Listener
 	srv          *http.Server
@@ -427,7 +428,7 @@ func StartHTTPProxy(username, password string, useTLS bool) (*HTTPProxy, error) 
 		return nil, err
 	}
 	if useTLS {
-		cert, err := generateSelfSignedLoopbackCert()
+		cert, err := sharedLoopbackCert()
 		if err != nil {
 			_ = ln.Close()
 			return nil, err
@@ -597,6 +598,30 @@ func relayBidirectional(a, b net.Conn) {
 		}
 	}()
 	wg.Wait()
+}
+
+var (
+	loopbackCertOnce sync.Once
+	loopbackCert     tls.Certificate
+	loopbackCertErr  error
+)
+
+// sharedLoopbackCert returns one self-signed 127.0.0.1 certificate shared by every test https proxy,
+// so a single PEM (see LoopbackCertPEM) is enough for Mihomo to trust all of them.
+func sharedLoopbackCert() (tls.Certificate, error) {
+	loopbackCertOnce.Do(func() {
+		loopbackCert, loopbackCertErr = generateSelfSignedLoopbackCert()
+	})
+	return loopbackCert, loopbackCertErr
+}
+
+// LoopbackCertPEM returns the PEM encoding of the certificate served by https test proxies.
+func LoopbackCertPEM() ([]byte, error) {
+	cert, err := sharedLoopbackCert()
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), nil
 }
 
 func generateSelfSignedLoopbackCert() (tls.Certificate, error) {

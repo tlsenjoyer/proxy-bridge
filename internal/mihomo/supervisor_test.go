@@ -81,7 +81,7 @@ func TestStartInitialGateProbeAndTargetedDisconnect(t *testing.T) {
 				Name:    "slot-1",
 				Port:    slot1Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -93,7 +93,7 @@ func TestStartInitialGateProbeAndTargetedDisconnect(t *testing.T) {
 				Name:    "slot-10",
 				Port:    slot2Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -279,7 +279,7 @@ func TestReloadConfigPreservesActiveConnectionsAndRejectsInvalidYAML(t *testing.
 				Name:    "slot-1",
 				Port:    slot1Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -291,7 +291,7 @@ func TestReloadConfigPreservesActiveConnectionsAndRejectsInvalidYAML(t *testing.
 				Name:    "slot-2",
 				Port:    slot2Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,

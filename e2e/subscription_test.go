@@ -42,7 +42,7 @@ func TestSubscriptionCacheCreatedAndFallbackOnStartup(t *testing.T) {
 	}
 	defer bridge1.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("sub-e1u", "sub-e1p")
 	if err != nil {
 		t.Fatal(err)
@@ -98,7 +98,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSecretURL, healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://sub-e1u:sub-e1p@%s", eg1.Addr()))
@@ -288,7 +288,7 @@ func TestManualUpdateSubscriptionLiveReloadAndFailurePreservesCacheAndStreams(t 
 	}
 	defer bridge2.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("man-e1u", "man-e1p")
 	if err != nil {
 		t.Fatal(err)
@@ -358,7 +358,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSecretURL, healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://man-e1u:man-e1p@%s", eg1.Addr()))
@@ -546,7 +546,7 @@ func TestPeriodicSubscriptionRefreshDoesNotInterruptSlots(t *testing.T) {
 	}
 	defer bridge2.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("tmr-e1u", "tmr-e1p")
 	if err != nil {
 		t.Fatal(err)
@@ -610,7 +610,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSecretURL, healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://tmr-e1u:tmr-e1p@%s", eg1.Addr()))
@@ -694,7 +694,7 @@ func TestVanishedBridgeWarningAndZeroBridgeReject(t *testing.T) {
 	}
 	defer bridge2.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("van-e1u", "van-e1p")
 	if err != nil {
 		t.Fatal(err)
@@ -772,7 +772,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/vanish-sub-secret", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://van-e1u:van-e1p@%s", eg1.Addr()))
@@ -845,6 +845,6 @@ slots:
 		t.Fatalf("expected slot-1 to reject traffic with 0 matching bridges, got 200 %q", body)
 	}
 	if eg1.ConnectCount.Load() != egCountBefore {
-		t.Fatalf("direct egress bypass detected with 0 matching bridges! before=%d after=%d", egCountBefore, eg1.ConnectCount.Load())
+		t.Fatalf("direct exit bypass detected with 0 matching bridges! before=%d after=%d", egCountBefore, eg1.ConnectCount.Load())
 	}
 }
