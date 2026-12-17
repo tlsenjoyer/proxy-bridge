@@ -24,7 +24,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "socks5://secretuser:secretpass@203.0.113.10:1080"
+    exit_proxy: "socks5://secretuser:secretpass@203.0.113.10:1080"
     country: "US"
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
@@ -536,7 +536,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "supersecretuser:supersecretpass@203.0.113.10:1080"
+    exit_proxy: "supersecretuser:supersecretpass@203.0.113.10:1080"
     country: "US"
 `
 	if err := os.WriteFile(cfgPath, []byte(badCfg), 0o600); err != nil {

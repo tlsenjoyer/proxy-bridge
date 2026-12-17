@@ -9,20 +9,20 @@ import (
 	"time"
 )
 
-// EgressTracker maps active outbound TCP local addresses (ip:port) from test proxies to egress labels.
-type EgressTracker struct {
+// ExitTracker maps active outbound TCP local addresses (ip:port) from test proxies to exit labels.
+type ExitTracker struct {
 	mu     sync.RWMutex
 	labels map[string]string
 }
 
-// NewEgressTracker creates an EgressTracker for distinguishing local test egress proxies in GeoServer.
-func NewEgressTracker() *EgressTracker {
-	return &EgressTracker{
+// NewExitTracker creates an ExitTracker for distinguishing local test exit proxies in GeoServer.
+func NewExitTracker() *ExitTracker {
+	return &ExitTracker{
 		labels: make(map[string]string),
 	}
 }
 
-func (t *EgressTracker) Register(localAddr, label string) {
+func (t *ExitTracker) Register(localAddr, label string) {
 	if t == nil || localAddr == "" || label == "" {
 		return
 	}
@@ -31,7 +31,7 @@ func (t *EgressTracker) Register(localAddr, label string) {
 	t.mu.Unlock()
 }
 
-func (t *EgressTracker) Unregister(localAddr string) {
+func (t *ExitTracker) Unregister(localAddr string) {
 	if t == nil || localAddr == "" {
 		return
 	}
@@ -40,7 +40,7 @@ func (t *EgressTracker) Unregister(localAddr string) {
 	t.mu.Unlock()
 }
 
-func (t *EgressTracker) Lookup(remoteAddr string) string {
+func (t *ExitTracker) Lookup(remoteAddr string) string {
 	if t == nil || remoteAddr == "" {
 		return ""
 	}
@@ -50,7 +50,7 @@ func (t *EgressTracker) Lookup(remoteAddr string) string {
 	return label
 }
 
-// GeoRule defines how GeoServer responds for a given egress label (or default "").
+// GeoRule defines how GeoServer responds for a given exit label (or default "").
 type GeoRule struct {
 	StatusCode int
 	IP         string
@@ -62,7 +62,7 @@ type GeoRule struct {
 // GeoServer is a controllable local geolocation HTTP server for E2E tests.
 type GeoServer struct {
 	srv          *httptest.Server
-	tracker      *EgressTracker
+	tracker      *ExitTracker
 	RequestCount atomic.Int64
 
 	mu      sync.Mutex
@@ -76,8 +76,8 @@ func StartGeoServer(defaultRule GeoRule) *GeoServer {
 	return StartGeoServerWithTracker(defaultRule, nil)
 }
 
-// StartGeoServerWithTracker starts a controllable geo HTTP server that resolves egress labels via tracker.
-func StartGeoServerWithTracker(defaultRule GeoRule, tracker *EgressTracker) *GeoServer {
+// StartGeoServerWithTracker starts a controllable geo HTTP server that resolves exit labels via tracker.
+func StartGeoServerWithTracker(defaultRule GeoRule, tracker *ExitTracker) *GeoServer {
 	g := &GeoServer{
 		tracker: tracker,
 		rules: map[string]GeoRule{
@@ -97,7 +97,7 @@ func (g *GeoServer) Close() {
 	g.srv.Close()
 }
 
-// SetDefault updates the fallback response rule used when no egress label matches.
+// SetDefault updates the fallback response rule used when no exit label matches.
 func (g *GeoServer) SetDefault(rule GeoRule) {
 	g.SetForLabel("", rule)
 }

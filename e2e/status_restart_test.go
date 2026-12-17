@@ -29,13 +29,13 @@ type statusJSON struct {
 	Slots []struct {
 		Name            string    `json:"name"`
 		Port            int       `json:"port"`
-		Egress          string    `json:"egress"`
+		ExitProxy       string    `json:"exit_proxy"`
 		ExpectedCountry string    `json:"expected_country"`
 		State           string    `json:"state"`
 		GateOpen        bool      `json:"gate_open"`
 		BlockReason     string    `json:"block_reason"`
 		LastCheck       time.Time `json:"last_check"`
-		EgressIP        string    `json:"egress_ip"`
+		ExitIP          string    `json:"exit_ip"`
 		Services        []struct {
 			Service string `json:"service"`
 			IP      string `json:"ip"`
@@ -92,7 +92,7 @@ func TestStatusReflectsFailoverAllBridgesDownAndRedactsSecrets(t *testing.T) {
 	}
 	defer bridge2.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("eg1-user", "eg1-pass")
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +139,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	subSecretURL := subSrv.URL + "/sub-secret-path?token=sub-query-secret"
 	cfgYAML := fmt.Sprintf(`
 subscription:
@@ -158,11 +158,11 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-2"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "DE"
 `, subSecretURL, healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://eg1-user:eg1-pass@%s", eg1.Addr()),
@@ -200,9 +200,9 @@ slots:
 	}
 
 	s1 := st.Slots[0]
-	if s1.Name != "slot-1" || s1.Port != slotPorts[0] || s1.Egress != "socks5://"+eg1.Addr() ||
+	if s1.Name != "slot-1" || s1.Port != slotPorts[0] || s1.ExitProxy != "socks5://"+eg1.Addr() ||
 		s1.ExpectedCountry != "US" || s1.State != "open" || !s1.GateOpen || s1.BlockReason != "" ||
-		s1.LastCheck.IsZero() || s1.EgressIP != "203.0.113.10" || len(s1.Services) != 2 {
+		s1.LastCheck.IsZero() || s1.ExitIP != "203.0.113.10" || len(s1.Services) != 2 {
 		t.Fatalf("unexpected slot-1 status: %+v", s1)
 	}
 	if s1.Services[0].Country != "US" || s1.Services[1].Country != "US" {
@@ -210,9 +210,9 @@ slots:
 	}
 
 	s2 := st.Slots[1]
-	if s2.Name != "slot-2" || s2.Port != slotPorts[1] || s2.Egress != "http://"+eg2.Addr() ||
+	if s2.Name != "slot-2" || s2.Port != slotPorts[1] || s2.ExitProxy != "http://"+eg2.Addr() ||
 		s2.ExpectedCountry != "DE" || s2.State != "open" || !s2.GateOpen ||
-		s2.EgressIP != "198.51.100.20" || len(s2.Services) != 2 {
+		s2.ExitIP != "198.51.100.20" || len(s2.Services) != 2 {
 		t.Fatalf("unexpected slot-2 status: %+v", s2)
 	}
 
@@ -274,7 +274,7 @@ slots:
 	}
 }
 
-func TestStatusDistinguishesSlotEgressFailureOverHealthyBridge(t *testing.T) {
+func TestStatusDistinguishesSlotExitFailureOverHealthyBridge(t *testing.T) {
 	bin := buildProxyBridgeBinary(t, "")
 	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("OK"))
@@ -292,7 +292,7 @@ func TestStatusDistinguishesSlotEgressFailureOverHealthyBridge(t *testing.T) {
 	}
 	defer bridge1.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("eg1-u-sec", "eg1-p-sec")
 	if err != nil {
 		t.Fatal(err)
@@ -301,7 +301,7 @@ func TestStatusDistinguishesSlotEgressFailureOverHealthyBridge(t *testing.T) {
 	eg1.Tracker = tracker
 	defer eg1.Close()
 
-	// Start eg2 initially healthy, then shut it down to verify live transition to egress failure.
+	// Start eg2 initially healthy, then shut it down to verify live transition to exit failure.
 	eg2, err := testkit.StartHTTPProxy("eg2-u-sec", "eg2-p-sec", false)
 	if err != nil {
 		t.Fatal(err)
@@ -333,7 +333,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -350,13 +350,13 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-2"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "DE"
-`, subSrv.URL+"/sub-secret-egress", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
+`, subSrv.URL+"/sub-secret-exit", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://eg1-u-sec:eg1-p-sec@%s", eg1.Addr()),
 		slotPorts[1], fmt.Sprintf("http://eg2-u-sec:eg2-p-sec@%s", eg2Addr))
 
@@ -375,22 +375,22 @@ slots:
 		}
 		s2 := st.Slots[1]
 		return s2.State == "blocked" && !s2.GateOpen &&
-			strings.Contains(s2.BlockReason, "egress") &&
+			strings.Contains(s2.BlockReason, "exit proxy") &&
 			strings.Contains(s2.BlockReason, "bridge-1")
-	}, fmt.Sprintf("expected slot-2 to report egress failure over healthy bridge-1; last status:\n%s", rawJSON))
+	}, fmt.Sprintf("expected slot-2 to report exit failure over healthy bridge-1; last status:\n%s", rawJSON))
 
 	// Sibling slot-1 MUST remain open and working.
 	if st.Slots[0].State != "open" || !st.Slots[0].GateOpen {
 		t.Fatalf("expected sibling slot-1 to remain open, got %+v", st.Slots[0])
 	}
 	if body, code, err := httpGetViaSlot(fmt.Sprintf("127.0.0.1:%d", slotPorts[0]), targetSrv.URL); err != nil || code != http.StatusOK || body != "OK" {
-		t.Fatalf("slot-1 traffic failed while slot-2 egress was down: code=%d body=%q err=%v", code, body, err)
+		t.Fatalf("slot-1 traffic failed while slot-2 exit was down: code=%d body=%q err=%v", code, body, err)
 	}
 
 	// Both geo service entries on slot-2 must record errors (and no IP/country).
 	s2 := st.Slots[1]
 	if len(s2.Services) != 2 || s2.Services[0].Error == "" || s2.Services[1].Error == "" {
-		t.Fatalf("expected both geo services to report errors for failed egress, got %+v", s2.Services)
+		t.Fatalf("expected both geo services to report errors for failed exit, got %+v", s2.Services)
 	}
 
 	humanOut := runStatusHuman(t, bin, stateDir)
@@ -400,7 +400,7 @@ slots:
 
 	// Ensure zero secret leaks across status outputs and logs.
 	rawLogBytes, _ := os.ReadFile(filepath.Join(stateDir, "proxy-bridge.log"))
-	for _, secret := range []string{"sub-secret-egress", "b1-u-sec", "b1-p-sec", "eg1-u-sec", "eg1-p-sec", "eg2-u-sec", "eg2-p-sec"} {
+	for _, secret := range []string{"sub-secret-exit", "b1-u-sec", "b1-p-sec", "eg1-u-sec", "eg1-p-sec", "eg2-u-sec", "eg2-p-sec"} {
 		for label, text := range map[string]string{
 			"status_json":  rawJSON,
 			"status_human": humanOut,
@@ -434,7 +434,7 @@ func TestRestartRestoresMihomoAndSlotsCleanly(t *testing.T) {
 	}
 	defer bridge1.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartSOCKS5Proxy("rst-e1u", "rst-e1p")
 	if err != nil {
 		t.Fatal(err)
@@ -484,8 +484,8 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
-	renderCfg := func(s2Egress, s2Country string) string {
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
+	renderCfg := func(s2Exit, s2Country string) string {
 		return fmt.Sprintf(`
 subscription:
   url: %q
@@ -502,15 +502,15 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-2"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: %q
 `, subSrv.URL+"/sub-restart-secret", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 			slotPorts[0], fmt.Sprintf("socks5://rst-e1u:rst-e1p@%s", eg1.Addr()),
-			slotPorts[1], s2Egress, s2Country)
+			slotPorts[1], s2Exit, s2Country)
 	}
 
 	workDir := t.TempDir()
@@ -586,7 +586,7 @@ slots:
 	if len(stAfter.Slots) != 2 || !stAfter.Slots[0].GateOpen || !stAfter.Slots[1].GateOpen {
 		t.Fatalf("expected both slots open immediately after restart, got: %s", rawAfter)
 	}
-	if stAfter.Slots[1].ExpectedCountry != "NL" || stAfter.Slots[1].EgressIP != "198.51.100.77" {
+	if stAfter.Slots[1].ExpectedCountry != "NL" || stAfter.Slots[1].ExitIP != "198.51.100.77" {
 		t.Fatalf("slot-2 did not pick up updated config on restart: %+v", stAfter.Slots[1])
 	}
 
@@ -620,8 +620,8 @@ func TestZeroSecretLeaksAcrossErrorsAndCLICommands(t *testing.T) {
 	secrets := []string{
 		"sub-secret-leak-check",
 		"sub-query-secret-999",
-		"egress-user-leak",
-		"egress-pass-leak",
+		"exit-user-leak",
+		"exit-pass-leak",
 		"bridge-user-leak",
 		"bridge-pass-leak",
 	}
@@ -643,7 +643,7 @@ subscription:
 slots:
   - name: "slot-1"
     port: "not-a-number"
-    egress: "socks5://egress-user-leak:egress-pass-leak@127.0.0.1:31001"
+    exit_proxy: "socks5://exit-user-leak:exit-pass-leak@127.0.0.1:31001"
     country: "US"
 `
 	if err := os.WriteFile(malformedCfg, []byte(malformedBody), 0o600); err != nil {
@@ -675,9 +675,9 @@ bridges:
 slots:
   - name: "slot-1"
     port: %d
-    egress: "socks5://egress-user-leak:egress-pass-leak@127.0.0.1:31001"
+    exit_proxy: "socks5://exit-user-leak:exit-pass-leak@127.0.0.1:31001"
     country: "US"
-`, subErrSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", reserveFreeLoopbackPorts(t, 1)[0])
+`, subErrSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", testkit.ReserveLoopbackPorts(t, 1)[0])
 	if err := os.WriteFile(netErrCfg, []byte(netErrBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -722,7 +722,7 @@ func main() {
 			os.Exit(0)
 		}
 	}
-	fmt.Fprintln(os.Stderr, "fatal dial socks5://egress-user-leak:egress-pass-leak@127.0.0.1:31001 via bridge-user-leak:bridge-pass-leak Bearer leak-token-123")
+	fmt.Fprintln(os.Stderr, "fatal dial socks5://exit-user-leak:exit-pass-leak@127.0.0.1:31001 via bridge-user-leak:bridge-pass-leak Bearer leak-token-123")
 	os.Exit(1)
 }
 `
@@ -751,9 +751,9 @@ bridges:
 slots:
   - name: "slot-1"
     port: %d
-    egress: "socks5://egress-user-leak:egress-pass-leak@127.0.0.1:31001"
+    exit_proxy: "socks5://exit-user-leak:exit-pass-leak@127.0.0.1:31001"
     country: "US"
-`, okSubSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", reserveFreeLoopbackPorts(t, 1)[0])
+`, okSubSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", testkit.ReserveLoopbackPorts(t, 1)[0])
 	if err := os.WriteFile(crashCfg, []byte(crashBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -773,5 +773,3 @@ slots:
 		}
 	}
 }
-
-

@@ -68,8 +68,8 @@ func TestStartInitialGateProbeAndTargetedDisconnect(t *testing.T) {
 	b1H, b1P := b1.HostPort()
 	eg1H, eg1P := eg1.HostPort()
 
-	slot1Port := freeLoopbackPort(t)
-	slot2Port := freeLoopbackPort(t)
+	slot1Port := testkit.ReserveLoopbackPorts(t, 1)[0]
+	slot2Port := testkit.ReserveLoopbackPorts(t, 1)[0]
 
 	cfg := &config.Config{
 		BridgeCheck: config.BridgeCheckConfig{
@@ -81,7 +81,7 @@ func TestStartInitialGateProbeAndTargetedDisconnect(t *testing.T) {
 				Name:    "slot-1",
 				Port:    slot1Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -93,7 +93,7 @@ func TestStartInitialGateProbeAndTargetedDisconnect(t *testing.T) {
 				Name:    "slot-10",
 				Port:    slot2Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -266,8 +266,8 @@ func TestReloadConfigPreservesActiveConnectionsAndRejectsInvalidYAML(t *testing.
 	b2H, b2P := b2.HostPort()
 	eg1H, eg1P := eg1.HostPort()
 
-	slot1Port := freeLoopbackPort(t)
-	slot2Port := freeLoopbackPort(t)
+	slot1Port := testkit.ReserveLoopbackPorts(t, 1)[0]
+	slot2Port := testkit.ReserveLoopbackPorts(t, 1)[0]
 
 	cfg := &config.Config{
 		BridgeCheck: config.BridgeCheckConfig{
@@ -279,7 +279,7 @@ func TestReloadConfigPreservesActiveConnectionsAndRejectsInvalidYAML(t *testing.
 				Name:    "slot-1",
 				Port:    slot1Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -291,7 +291,7 @@ func TestReloadConfigPreservesActiveConnectionsAndRejectsInvalidYAML(t *testing.
 				Name:    "slot-2",
 				Port:    slot2Port,
 				Country: "US",
-				ParsedEgress: config.EgressProxy{
+				ParsedExitProxy: config.ExitProxy{
 					Scheme:   "socks5",
 					Host:     eg1H,
 					Port:     eg1P,
@@ -402,17 +402,6 @@ func TestReloadConfigPreservesActiveConnectionsAndRejectsInvalidYAML(t *testing.
 		t.Fatalf("slot-1 failed after rejected reload: err=%v resp=%v", err, resp)
 	}
 	_ = resp.Body.Close()
-}
-
-func freeLoopbackPort(t *testing.T) int {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return p
 }
 
 func httpClientViaProxy(proxyAddr, user, pass string) *http.Client {

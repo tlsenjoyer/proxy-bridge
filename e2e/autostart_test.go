@@ -61,7 +61,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "socks5://installuser:installpass@203.0.113.10:1080"
+    exit_proxy: "socks5://installuser:installpass@203.0.113.10:1080"
     country: "US"
 `
 	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o644); err != nil {
@@ -210,7 +210,7 @@ bridges:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "baduser:badpass@203.0.113.10:1080"
+    exit_proxy: "baduser:badpass@203.0.113.10:1080"
     country: "US"
 `), 0o600); err != nil {
 		t.Fatalf("write bad config: %v", err)

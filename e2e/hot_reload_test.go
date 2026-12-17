@@ -55,34 +55,6 @@ func startManagedProxyBridge(t *testing.T, bin, mihomoBin, cfgPath, stateDir str
 	return outBuf, waitDone, stop
 }
 
-func writeConfigAtomic(t *testing.T, cfgPath string, data string) {
-	t.Helper()
-	dir := filepath.Dir(cfgPath)
-	tmp, err := os.CreateTemp(dir, ".syncthing-test-*.tmp")
-	if err != nil {
-		t.Fatalf("create temp config: %v", err)
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.WriteString(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		t.Fatalf("write temp config: %v", err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		t.Fatalf("chmod temp config: %v", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		t.Fatalf("close temp config: %v", err)
-	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		_ = os.Remove(tmpPath)
-		t.Fatalf("rename temp config: %v", err)
-	}
-}
-
 func TestHotReloadAtomicReplacePreservesUnchangedStreamAndBlocksModifiedAddedSlotsWhileGeoDelayed(t *testing.T) {
 	bin := buildProxyBridgeBinary(t, "")
 	mihomoBin := findMihomoBinary(t)
@@ -105,7 +77,7 @@ func TestHotReloadAtomicReplacePreservesUnchangedStreamAndBlocksModifiedAddedSlo
 	}
 	defer bridge1.Close()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	egA, err := testkit.StartSOCKS5Proxy("hr-eau", "hr-eap")
 	if err != nil {
 		t.Fatal(err)
@@ -161,7 +133,7 @@ func TestHotReloadAtomicReplacePreservesUnchangedStreamAndBlocksModifiedAddedSlo
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 3)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 3)
 	cfgV1 := fmt.Sprintf(`
 subscription:
   url: %q
@@ -178,11 +150,11 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-b"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://hr-eau:hr-eap@%s", egA.Addr()),
@@ -237,22 +209,22 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-b"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-c"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "DE"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://hr-eau:hr-eap@%s", egA.Addr()),
 		slotPorts[1], fmt.Sprintf("socks5://hr-eb2u:hr-eb2p@%s", egB2.Addr()),
 		slotPorts[2], fmt.Sprintf("socks5://hr-ecu:hr-ecp@%s", egC.Addr()))
 
-	writeConfigAtomic(t, cfgPath, cfgV2)
+	testkit.WriteFileAtomic(t, cfgPath, cfgV2)
 
 	// Wait until reload has been applied and the new slot-b + slot-c probes are waiting on held geo servers.
 	waitCondition(t, 10*time.Second, func() bool {
@@ -332,7 +304,7 @@ slots:
 	if cfgV3 == cfgV2 {
 		t.Fatalf("failed to construct cfgV3 country update")
 	}
-	writeConfigAtomic(t, cfgPath, cfgV3)
+	testkit.WriteFileAtomic(t, cfgPath, cfgV3)
 
 	waitCondition(t, 10*time.Second, func() bool {
 		return geo1.WaitingCount() >= 1 && geo2.WaitingCount() >= 1
@@ -432,7 +404,7 @@ func TestHotReloadRemoveSlotUpdateBridgesIntervalAndSubscriptionLive(t *testing.
 	}))
 	defer subSrv2.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	cfgV1 := fmt.Sprintf(`
 subscription:
   url: %q
@@ -450,11 +422,11 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-c"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv1.URL+"/sub1", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://rm-eau:rm-eap@%s", egA.Addr()),
@@ -505,13 +477,13 @@ country_check:
 slots:
   - name: "slot-a"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv2.URL+"/sub2", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://rm-eau:rm-eap@%s", egA.Addr()))
 
 	b2Before := bridge2.ConnectCount.Load()
-	writeConfigAtomic(t, cfgPath, cfgV2)
+	testkit.WriteFileAtomic(t, cfgPath, cfgV2)
 
 	// Wait for slot-c's port to close (removed) and status to show only slot-a + bridge-2.
 	waitCondition(t, 10*time.Second, func() bool {
@@ -559,7 +531,7 @@ slots:
 	failSub2.Store(true)
 	subSecretFailURL := subSrv2.URL + "/broken-sub-secret-path?token=broken-sub-tok-555"
 	cfgV3 := strings.Replace(cfgV2, subSrv2.URL+"/sub2", subSecretFailURL, 1)
-	writeConfigAtomic(t, cfgPath, cfgV3)
+	testkit.WriteFileAtomic(t, cfgPath, cfgV3)
 
 	waitCondition(t, 10*time.Second, func() bool {
 		st, _ := runStatusJSON(t, bin, stateDir)
@@ -625,7 +597,7 @@ func TestHotReloadInvalidConfigSyncthingConflictAndSecretRedaction(t *testing.T)
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	cfgValid := fmt.Sprintf(`
 subscription:
   url: %q
@@ -642,7 +614,7 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub-valid", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://inv-e1u:inv-e1p@%s", eg1.Addr()))
@@ -705,10 +677,10 @@ bridges:
 slots:
   - name: "slot-1"
     port: %d
-    egress: "hotreload-bad-user:hotreload-bad-pass-999@127.0.0.1:31001"
+    exit_proxy: "hotreload-bad-user:hotreload-bad-pass-999@127.0.0.1:31001"
     country: "US"
 `, slotPorts[0])
-	writeConfigAtomic(t, cfgPath, cfgInvalid)
+	testkit.WriteFileAtomic(t, cfgPath, cfgInvalid)
 
 	waitCondition(t, 10*time.Second, func() bool {
 		for _, ev := range readLogEvents(t, stateDir) {
@@ -746,7 +718,7 @@ slots:
 	})
 
 	// 3. Restore valid config -> warning clears and stream keeps working.
-	writeConfigAtomic(t, cfgPath, cfgValid)
+	testkit.WriteFileAtomic(t, cfgPath, cfgValid)
 	waitCondition(t, 10*time.Second, func() bool {
 		st, _ := runStatusJSON(t, bin, stateDir)
 		return len(st.Warnings) == 0 && len(st.Slots) == 1 && st.Slots[0].GateOpen

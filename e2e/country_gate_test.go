@@ -25,7 +25,7 @@ type logEvent struct {
 	Slot            string `json:"slot"`
 	ExpectedCountry string `json:"expected_country"`
 	Gate            string `json:"gate"`
-	EgressIP        string `json:"egress_ip"`
+	ExitIP          string `json:"exit_ip"`
 	Reason          string `json:"reason"`
 	Services        []struct {
 		Service string `json:"service"`
@@ -121,11 +121,11 @@ func TestCountryGateDelaysClientTrafficUntilFirstCheckCompletes(t *testing.T) {
 	defer bridge.Close()
 	bH, bP := bridge.HostPort()
 
-	egress, err := testkit.StartSOCKS5Proxy("eu", "ep")
+	exit, err := testkit.StartSOCKS5Proxy("eu", "ep")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer egress.Close()
+	defer exit.Close()
 
 	geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.10", Country: "US"})
 	defer geo1.Close()
@@ -150,7 +150,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -167,10 +167,10 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub-secret", healthSrv.URL+"/health", geo1.URL()+"/geo1", geo2.URL()+"/geo2",
-		slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", egress.Addr()))
+		slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", exit.Addr()))
 
 	stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
 	slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
@@ -202,7 +202,7 @@ slots:
 	waitCondition(t, 3*time.Second, func() bool {
 		events := readLogEvents(t, stateDir)
 		for _, ev := range events {
-			if ev.Event == "slot_unlocked" && ev.Slot == "slot-1" && ev.EgressIP == "203.0.113.10" && len(ev.Services) == 2 {
+			if ev.Event == "slot_unlocked" && ev.Slot == "slot-1" && ev.ExitIP == "203.0.113.10" && len(ev.Services) == 2 {
 				return true
 			}
 		}
@@ -229,11 +229,11 @@ func TestCountryGateDecisionTableProbeRoutingAutoUnlockAndLogs(t *testing.T) {
 	defer bridge.Close()
 	bH, bP := bridge.HostPort()
 
-	egress, err := testkit.StartSOCKS5Proxy("eu-secret", "ep-secret")
+	exit, err := testkit.StartSOCKS5Proxy("eu-secret", "ep-secret")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer egress.Close()
+	defer exit.Close()
 
 	// Row 1: both confirm expected country (US, US)
 	geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.50", Country: "US"})
@@ -255,7 +255,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -272,20 +272,20 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/top-secret-sub-url", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
-		slotPorts[0], fmt.Sprintf("socks5://eu-secret:ep-secret@%s", egress.Addr()))
+		slotPorts[0], fmt.Sprintf("socks5://eu-secret:ep-secret@%s", exit.Addr()))
 
 	stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
 	slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
 
 	waitSlotsUnlocked(t, stateDir, []string{"slot-1"}, logs)
 
-	// Verify checks traversed bridge -> egress -> geo1 & geo2.
-	if bridge.ConnectCount.Load() < 2 || egress.ConnectCount.Load() < 2 || geo1.RequestCount.Load() < 1 || geo2.RequestCount.Load() < 1 {
-		t.Fatalf("expected probes to traverse bridge->egress->geo; bridge=%d egress=%d geo1=%d geo2=%d",
-			bridge.ConnectCount.Load(), egress.ConnectCount.Load(), geo1.RequestCount.Load(), geo2.RequestCount.Load())
+	// Verify checks traversed bridge -> exit -> geo1 & geo2.
+	if bridge.ConnectCount.Load() < 2 || exit.ConnectCount.Load() < 2 || geo1.RequestCount.Load() < 1 || geo2.RequestCount.Load() < 1 {
+		t.Fatalf("expected probes to traverse bridge->exit->geo; bridge=%d exit=%d geo1=%d geo2=%d",
+			bridge.ConnectCount.Load(), exit.ConnectCount.Load(), geo1.RequestCount.Load(), geo2.RequestCount.Load())
 	}
 
 	// Row 1 open: HTTP and SOCKS5 succeed.
@@ -314,17 +314,17 @@ slots:
 		return err != nil || code != http.StatusOK
 	}, fmt.Sprintf("expected row 3 (wrong country + unavailable) to block slot; logs:\n%s", logs.String()))
 
-	// Verify probes CONTINUE traversing bridge -> egress -> geo while slot is blocked!
+	// Verify probes CONTINUE traversing bridge -> exit -> geo while slot is blocked!
 	bBlockedBefore := bridge.ConnectCount.Load()
-	eBlockedBefore := egress.ConnectCount.Load()
+	eBlockedBefore := exit.ConnectCount.Load()
 	g1BlockedBefore := geo1.RequestCount.Load()
 	g2BlockedBefore := geo2.RequestCount.Load()
 	waitCondition(t, 3*time.Second, func() bool {
 		return geo1.RequestCount.Load() >= g1BlockedBefore+2 &&
 			geo2.RequestCount.Load() >= g2BlockedBefore+2 &&
 			bridge.ConnectCount.Load() >= bBlockedBefore+2 &&
-			egress.ConnectCount.Load() >= eBlockedBefore+2
-	}, "expected geo probes to keep routing through bridge->egress while slot is blocked")
+			exit.ConnectCount.Load() >= eBlockedBefore+2
+	}, "expected geo probes to keep routing through bridge->exit while slot is blocked")
 
 	// Row 4: services disagree (US vs DE) -> remains blocked.
 	geo1.SetDefault(testkit.GeoRule{IP: "203.0.113.52", Country: "US"})
@@ -393,13 +393,13 @@ slots:
 		if len(ev.Services) != 2 {
 			t.Fatalf("expected 2 service answers in log event %+v", ev)
 		}
-		if ev.Event == "slot_unlocked" && ev.EgressIP == "203.0.113.50" {
+		if ev.Event == "slot_unlocked" && ev.ExitIP == "203.0.113.50" {
 			sawUnlockInit = true
 		}
-		if ev.Event == "slot_blocked" && ev.EgressIP == "198.51.100.99" && ev.Services[0].Country == "DE" && ev.Services[1].Error != "" {
+		if ev.Event == "slot_blocked" && ev.ExitIP == "198.51.100.99" && ev.Services[0].Country == "DE" && ev.Services[1].Error != "" {
 			sawBlockMismatch = true
 		}
-		if ev.Event == "slot_unlocked" && ev.EgressIP == "203.0.113.53" && ev.Services[0].Country == "US" && ev.Services[1].Country == "US" {
+		if ev.Event == "slot_unlocked" && ev.ExitIP == "203.0.113.53" && ev.Services[0].Country == "US" && ev.Services[1].Country == "US" {
 			sawReunlock = true
 		}
 	}
@@ -458,7 +458,7 @@ func TestCountryGateDisconnectsActiveSlotWithoutInterruptingSiblingSlot(t *testi
 	defer bridge.Close()
 	bH, bP := bridge.HostPort()
 
-	tracker := testkit.NewEgressTracker()
+	tracker := testkit.NewExitTracker()
 	eg1, err := testkit.StartHTTPProxy("e1u", "e1p", false)
 	if err != nil {
 		t.Fatal(err)
@@ -499,7 +499,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -516,11 +516,11 @@ country_check:
 slots:
   - name: "slot-1"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
   - name: "slot-2"
     port: %d
-    egress: %q
+    exit_proxy: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health", geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("http://e1u:e1p@%s", eg1.Addr()),

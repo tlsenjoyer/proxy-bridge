@@ -223,8 +223,8 @@ func TestCheckSlotRoutesViaProbeProxyAndRedactsSecrets(t *testing.T) {
 	if strings.Contains(dec.Results[0].Service, "api-secret-tok") {
 		t.Fatalf("Service field leaked query token: %q", dec.Results[0].Service)
 	}
-	if dec.EgressIP != "203.0.113.42" {
-		t.Fatalf("EgressIP = %q, want 203.0.113.42", dec.EgressIP)
+	if dec.ExitIP != "203.0.113.42" {
+		t.Fatalf("ExitIP = %q, want 203.0.113.42", dec.ExitIP)
 	}
 	if proxyHits.Load() != 2 {
 		t.Fatalf("proxyHits = %d, want 2", proxyHits.Load())
@@ -248,5 +248,40 @@ func TestCheckSlotRoutesViaProbeProxyAndRedactsSecrets(t *testing.T) {
 		if strings.Contains(r.Error, "super-probe-secret") {
 			t.Fatalf("error leaked probe secret: %q", r.Error)
 		}
+	}
+}
+
+func TestEvaluateAnyNumberOfServices(t *testing.T) {
+	r := func(country string) geo.ServiceResult {
+		if country == "" {
+			return geo.ServiceResult{Error: "timeout"}
+		}
+		return geo.ServiceResult{IP: "1.1.1.1", Country: country}
+	}
+	cases := []struct {
+		name         string
+		results      []geo.ServiceResult
+		wantAllow    bool
+		wantDisagree bool
+	}{
+		{"single service confirms", []geo.ServiceResult{r("US")}, true, false},
+		{"three confirm", []geo.ServiceResult{r("US"), r("US"), r("US")}, true, false},
+		{"three, one unavailable", []geo.ServiceResult{r("US"), r(""), r("US")}, true, false},
+		{"three, last one differs", []geo.ServiceResult{r("US"), r("US"), r("DE")}, false, true},
+		{"three, first two wrong and equal, last matches", []geo.ServiceResult{r("DE"), r("DE"), r("US")}, false, true},
+		{"three, all wrong and equal", []geo.ServiceResult{r("DE"), r("DE"), r("DE")}, false, false},
+		{"three, wrong ones disagree", []geo.ServiceResult{r("DE"), r("FR"), r("DE")}, false, true},
+		{"three, none determined", []geo.ServiceResult{r(""), r(""), r("")}, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := geo.Evaluate("US", tc.results)
+			if d.Allow != tc.wantAllow {
+				t.Fatalf("Allow = %v (reason=%q), want %v", d.Allow, d.Reason, tc.wantAllow)
+			}
+			if disagree := strings.Contains(d.Reason, "disagree"); disagree != tc.wantDisagree {
+				t.Fatalf("reason %q: disagree = %v, want %v", d.Reason, disagree, tc.wantDisagree)
+			}
+		})
 	}
 }

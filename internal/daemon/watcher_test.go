@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tlsenjoyer/proxy-bridge/internal/testkit"
 )
 
 func TestConfigWatcherAtomicRenameAndDirectWrite(t *testing.T) {
@@ -37,13 +39,7 @@ func TestConfigWatcherAtomicRenameAndDirectWrite(t *testing.T) {
 	}
 
 	// 1. Atomic temp-file write + rename (Syncthing style).
-	tmpPath := filepath.Join(dir, ".syncthing.config.yaml.tmp")
-	if err := os.WriteFile(tmpPath, []byte("v2"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		t.Fatal(err)
-	}
+	testkit.WriteFileAtomic(t, cfgPath, "v2")
 
 	waitWatchCount(t, &calls, 1, 3*time.Second)
 

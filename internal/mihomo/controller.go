@@ -104,11 +104,11 @@ func (p *Process) TestProxyDelay(ctx context.Context, proxyName, checkURL string
 	return out.Delay, nil
 }
 
-// SetSlotGate switches gate-<slotName> between egress-<slotName> (allow=true) and REJECT (allow=false).
+// SetSlotGate switches gate-<slotName> between exit-<slotName> (allow=true) and REJECT (allow=false).
 func (p *Process) SetSlotGate(ctx context.Context, slotName string, allow bool) error {
 	target := "REJECT"
 	if allow {
-		target = "egress-" + slotName
+		target = "exit-" + slotName
 	}
 
 	payload, err := json.Marshal(struct {

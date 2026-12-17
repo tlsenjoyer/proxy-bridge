@@ -13,8 +13,8 @@ import (
 func TestRedactorScrubsURLsCredentialsAndTokens(t *testing.T) {
 	r := redact.New()
 	r.AddURL("https://subuser:subpass@sub.example.com/api/v1/sub-secret-path?token=tok123#frag")
-	r.AddEgress("socks5://egress-user:egress-pass@203.0.113.10:1080")
-	r.AddEgress("http://198.51.100.20:8080:eu:ep")
+	r.AddExitProxy("socks5://exit-user:exit-pass@203.0.113.10:1080")
+	r.AddExitProxy("http://198.51.100.20:8080:eu:ep")
 	r.AddSecret("mihomo-ctrl-secret-abcdef123456")
 	r.AddSecret("probe-secret-zyxwvu987654")
 	r.AddSecret("ctrl-api-bearer-001122334455")
@@ -32,9 +32,9 @@ func TestRedactorScrubsURLsCredentialsAndTokens(t *testing.T) {
 			preserved: []string{"connection refused", "[REDACTED]"},
 		},
 		{
-			name:      "egress login:pass@host:port and host:port:login:pass",
-			input:     `slot-1 failed: socks5://egress-user:egress-pass@203.0.113.10:1080 and http://198.51.100.20:8080:eu:ep`,
-			forbidden: []string{"egress-user", "egress-pass", "eu:ep"},
+			name:      "exit login:pass@host:port and host:port:login:pass",
+			input:     `slot-1 failed: socks5://exit-user:exit-pass@203.0.113.10:1080 and http://198.51.100.20:8080:eu:ep`,
+			forbidden: []string{"exit-user", "exit-pass", "eu:ep"},
 			preserved: []string{"slot-1 failed:", "203.0.113.10:1080", "198.51.100.20:8080", "[REDACTED]"},
 		},
 		{
@@ -95,7 +95,7 @@ subscription:
 slots:
   - name: "slot-1"
     port: 21001
-    egress: "baduser999:badpass999@127.0.0.1:31001"
+    exit_proxy: "baduser999:badpass999@127.0.0.1:31001"
     country: "US"
 `)
 	r := redact.New()

@@ -93,7 +93,7 @@ func buildStatus(
 	slots := gateCtrl.Snapshot()
 	for i := range slots {
 		slots[i].BlockReason = redactor.String(slots[i].BlockReason)
-		slots[i].Egress = redactor.String(slots[i].Egress)
+		slots[i].ExitProxy = redactor.String(slots[i].ExitProxy)
 		for j := range slots[i].Services {
 			slots[i].Services[j].Service = redactor.String(slots[i].Services[j].Service)
 			slots[i].Services[j].Error = redactor.String(slots[i].Services[j].Error)
@@ -154,19 +154,22 @@ func FormatStatus(st *StatusSnapshot) string {
 	for _, s := range st.Slots {
 		fmt.Fprintf(&b, "  - %s:\n", s.Name)
 		fmt.Fprintf(&b, "      Порт: 127.0.0.1:%d\n", s.Port)
-		fmt.Fprintf(&b, "      Выходной прокси: %s\n", s.Egress)
+		fmt.Fprintf(&b, "      Выходной прокси: %s\n", s.ExitProxy)
 		fmt.Fprintf(&b, "      Ожидаемая страна: %s\n", s.ExpectedCountry)
 		fmt.Fprintf(&b, "      Состояние: %s\n", formatSlotState(s.State, s.GateOpen))
 		if s.BlockReason != "" {
 			fmt.Fprintf(&b, "      Причина блокировки слота: %s\n", s.BlockReason)
+		}
+		if s.GateError != "" {
+			fmt.Fprintf(&b, "      Ошибка управления шлюзом слота: %s\n", s.GateError)
 		}
 		if s.LastCheck.IsZero() {
 			b.WriteString("      Последняя проверка: не выполнялась\n")
 		} else {
 			fmt.Fprintf(&b, "      Последняя проверка: %s\n", s.LastCheck.UTC().Format(time.RFC3339Nano))
 		}
-		if s.EgressIP != "" {
-			fmt.Fprintf(&b, "      Выходной IP: %s\n", s.EgressIP)
+		if s.ExitIP != "" {
+			fmt.Fprintf(&b, "      Выходной IP: %s\n", s.ExitIP)
 		} else {
 			b.WriteString("      Выходной IP: -\n")
 		}

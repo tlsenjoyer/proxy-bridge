@@ -2,16 +2,42 @@ package mihomo
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math"
 	"net"
-	"strings"
+	"os"
 
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"gopkg.in/yaml.v3"
 )
+
+// EnvTrustedCAFile is a test hook: path to a PEM file with the self-signed certificate that https
+// exit proxies present. When set, https exit proxies are pinned to that certificate's SHA-256
+// fingerprint, so end-to-end tests can use self-signed https exit proxies without any user-facing
+// option to disable certificate checks.
+const EnvTrustedCAFile = "PROXY_BRIDGE_TEST_CA_FILE"
+
+// testCertFingerprint returns the hex SHA-256 of the certificate in EnvTrustedCAFile, or "" if unset.
+func testCertFingerprint() (string, error) {
+	path := os.Getenv(EnvTrustedCAFile)
+	if path == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", EnvTrustedCAFile, err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return "", fmt.Errorf("%s: no certificate found", EnvTrustedCAFile)
+	}
+	sum := sha256.Sum256(block.Bytes)
+	return hex.EncodeToString(sum[:]), nil
+}
 
 // ProbeConfig configures Mihomo's loopback-only internal-probe listener used for country checks.
 type ProbeConfig struct {
@@ -55,7 +81,7 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 	bridgeNames := make([]string, 0, len(bridges))
 	for _, b := range bridges {
 		name, ok := b["name"].(string)
-		if !ok || name == "" || isReservedProxyName(name) {
+		if !ok || name == "" || config.IsReservedProxyName(name) {
 			continue
 		}
 		proxies = append(proxies, b)
@@ -79,9 +105,14 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 		"proxies":  bridgeNames,
 	})
 
+	pinnedFingerprint, err := testCertFingerprint()
+	if err != nil {
+		return nil, err
+	}
+
 	for _, slot := range cfg.Slots {
 		listenerName := "slot-" + slot.Name
-		egressName := "egress-" + slot.Name
+		exitName := "exit-" + slot.Name
 		gateName := "gate-" + slot.Name
 		probeUser := "probe-" + slot.Name
 
@@ -98,17 +129,17 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 			"password": probe.Secret,
 		})
 
-		egressNode := buildEgressProxy(egressName, slot)
-		proxies = append(proxies, egressNode)
+		exitNode := buildExitProxy(exitName, slot, pinnedFingerprint)
+		proxies = append(proxies, exitNode)
 
 		// REJECT must be index 0 so every slot starts blocked on cold start.
 		proxyGroups = append(proxyGroups, map[string]any{
 			"name":    gateName,
 			"type":    "select",
-			"proxies": []string{"REJECT", egressName},
+			"proxies": []string{"REJECT", exitName},
 		})
 
-		probeRules = append(probeRules, fmt.Sprintf("IN-USER,%s,%s", probeUser, egressName))
+		probeRules = append(probeRules, fmt.Sprintf("IN-USER,%s,%s", probeUser, exitName))
 		slotRules = append(slotRules, fmt.Sprintf("IN-NAME,%s,%s", listenerName, gateName))
 	}
 
@@ -150,8 +181,8 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 	return out, nil
 }
 
-func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
-	eg := slot.ParsedEgress
+func buildExitProxy(name string, slot config.SlotConfig, pinnedFingerprint string) map[string]any {
+	eg := slot.ParsedExitProxy
 	node := map[string]any{
 		"name":         name,
 		"server":       eg.Host,
@@ -170,8 +201,8 @@ func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
 		node["type"] = "http"
 		node["tls"] = true
 		node["udp"] = false
-		if slot.SkipCertVerify {
-			node["skip-cert-verify"] = true
+		if pinnedFingerprint != "" {
+			node["fingerprint"] = pinnedFingerprint
 		}
 	}
 
@@ -182,13 +213,4 @@ func buildEgressProxy(name string, slot config.SlotConfig) map[string]any {
 		node["password"] = eg.Password
 	}
 	return node
-}
-
-func isReservedProxyName(name string) bool {
-	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
-		return true
-	default:
-		return false
-	}
 }
