@@ -366,6 +366,48 @@ slots:
 `,
 		},
 		{
+			name: "bridge name colliding with generated bridges group",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridges:
+  - "bridges"
+slots:
+  - name: "s1"
+    port: 20001
+    exit_proxy: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "bridge name colliding with generated gate- prefix",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridges:
+  - "gate-s1"
+slots:
+  - name: "s1"
+    port: 20001
+    exit_proxy: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "bridge name colliding with generated exit- prefix",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+bridges:
+  - "exit-s1"
+slots:
+  - name: "s1"
+    port: 20001
+    exit_proxy: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
 			name: "zero country_check interval",
 			yaml: `
 subscription:

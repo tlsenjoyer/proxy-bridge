@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
+	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"github.com/tlsenjoyer/proxy-bridge/internal/fssec"
 	"gopkg.in/yaml.v3"
 )
@@ -136,7 +136,7 @@ func SelectBridges(s *Subscription, bridgeNames []string) (selected []map[string
 	byName := make(map[string]map[string]any, len(s.Proxies))
 	for _, p := range s.Proxies {
 		name, ok := p["name"].(string)
-		if !ok || name == "" || isReservedProxyName(name) {
+		if !ok || name == "" || config.IsReservedProxyName(name) {
 			continue
 		}
 		if _, exists := byName[name]; !exists {
@@ -150,24 +150,22 @@ func SelectBridges(s *Subscription, bridgeNames []string) (selected []map[string
 			missing = append(missing, name)
 			continue
 		}
-		selected = append(selected, cloneMap(node))
+		selected = append(selected, cloneNode(node))
 	}
 	return selected, missing
 }
 
-func isReservedProxyName(name string) bool {
-	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
-		return true
-	default:
-		return false
-	}
-}
+// routingKeys are Mihomo node options that steer where a node's own traffic goes. Routing is owned
+// by the service, so they are dropped from provider nodes.
+var routingKeys = []string{"dialer-proxy", "interface-name", "routing-mark"}
 
-func cloneMap(src map[string]any) map[string]any {
+func cloneNode(src map[string]any) map[string]any {
 	dst := make(map[string]any, len(src))
 	for k, v := range src {
 		dst[k] = v
+	}
+	for _, k := range routingKeys {
+		delete(dst, k)
 	}
 	return dst
 }

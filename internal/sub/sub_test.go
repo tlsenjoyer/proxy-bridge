@@ -167,3 +167,51 @@ proxies:
 		t.Fatalf("expected LoadFile to fail on missing file")
 	}
 }
+
+func TestSelectBridgesStripsRoutingKeysAndRejectsGeneratedNames(t *testing.T) {
+	parsed, err := sub.Parse([]byte(`
+proxies:
+  - name: "b1"
+    type: socks5
+    server: 127.0.0.1
+    port: 10001
+    dialer-proxy: "other"
+    interface-name: "eth0"
+    routing-mark: 7
+    udp: true
+  - name: "bridges"
+    type: socks5
+    server: 127.0.0.1
+    port: 10002
+  - name: "gate-slot-1"
+    type: socks5
+    server: 127.0.0.1
+    port: 10003
+  - name: "Exit-slot-1"
+    type: socks5
+    server: 127.0.0.1
+    port: 10004
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	selected, missing := sub.SelectBridges(parsed, []string{"b1", "bridges", "gate-slot-1", "Exit-slot-1"})
+	if len(selected) != 1 || selected[0]["name"] != "b1" {
+		t.Fatalf("selected = %v, want only b1", selected)
+	}
+	if len(missing) != 3 {
+		t.Fatalf("missing = %v, want the three names that collide with generated groups/proxies", missing)
+	}
+	for _, key := range []string{"dialer-proxy", "interface-name", "routing-mark"} {
+		if _, ok := selected[0][key]; ok {
+			t.Fatalf("routing key %q must be stripped from provider node, got %v", key, selected[0])
+		}
+	}
+	if selected[0]["udp"] != true || selected[0]["server"] != "127.0.0.1" {
+		t.Fatalf("node parameters must be kept, got %v", selected[0])
+	}
+	if _, ok := parsed.Proxies[0]["dialer-proxy"]; !ok {
+		t.Fatal("selecting bridges must not mutate the cached subscription")
+	}
+}

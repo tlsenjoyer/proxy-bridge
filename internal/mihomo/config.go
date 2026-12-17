@@ -8,7 +8,6 @@ import (
 	"math"
 	"net"
 	"os"
-	"strings"
 
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"gopkg.in/yaml.v3"
@@ -61,7 +60,7 @@ func BuildConfig(cfg *config.Config, bridges []map[string]any, controllerAddr, c
 	bridgeNames := make([]string, 0, len(bridges))
 	for _, b := range bridges {
 		name, ok := b["name"].(string)
-		if !ok || name == "" || isReservedProxyName(name) {
+		if !ok || name == "" || config.IsReservedProxyName(name) {
 			continue
 		}
 		proxies = append(proxies, b)
@@ -193,13 +192,4 @@ func buildExitProxy(name string, slot config.SlotConfig) map[string]any {
 		node["password"] = eg.Password
 	}
 	return node
-}
-
-func isReservedProxyName(name string) bool {
-	switch strings.ToUpper(strings.TrimSpace(name)) {
-	case "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE":
-		return true
-	default:
-		return false
-	}
 }
