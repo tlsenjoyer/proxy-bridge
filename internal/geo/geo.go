@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,7 +61,10 @@ func ParseResponse(body []byte) (ip, country string, err error) {
 	return ip, country, nil
 }
 
-// Evaluate applies ADR 0003 rules to the results of two independent geo services.
+// Evaluate applies ADR 0003 rules to the results of the independent geo services (any number):
+// the slot opens only if at least one service determined the country and every determined
+// country equals the expected one; any other country, including services disagreeing with each
+// other, or no determined country at all, blocks it.
 func Evaluate(expectedCountry string, results []ServiceResult) Decision {
 	expected := strings.ToUpper(strings.TrimSpace(expectedCountry))
 	var exitIP string
@@ -93,7 +97,7 @@ func Evaluate(expectedCountry string, results []ServiceResult) Decision {
 	}
 	if hasMismatch {
 		reason := fmt.Sprintf("country mismatch: expected %s", expected)
-		if len(determined) >= 2 && determined[0] != determined[1] {
+		if slices.Min(determined) != slices.Max(determined) {
 			reason = fmt.Sprintf("geo services disagree (expected %s)", expected)
 		}
 		return Decision{
