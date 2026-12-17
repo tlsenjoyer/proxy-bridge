@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -38,9 +39,11 @@ func DefaultStateDir() (string, error) {
 
 type runtimeInstance struct {
 	cfg            *config.Config
+	parsedSub      *sub.Subscription
 	probeCfg       mihomo.ProbeConfig
 	missingBridges []string
 	subWarning     string
+	configWarning  string
 	proc           *mihomo.Process
 	gateCtrl       *GateController
 	cancelGates    context.CancelFunc
@@ -59,7 +62,12 @@ type supervisor struct {
 	crashCh         chan error
 	resetSubTimerCh chan time.Duration
 
-	opMu    sync.Mutex
+	opMu              sync.Mutex
+	lastConfigHash    [32]byte
+	hasConfigHash     bool
+	lastBadConfigHash [32]byte
+	hasBadConfigHash  bool
+
 	stateMu sync.RWMutex
 	current *runtimeInstance
 }
@@ -130,6 +138,28 @@ func runSupervised(ctx context.Context, opts RunOptions, logOut io.Writer, redac
 	defer func() {
 		cancelSub()
 		subWG.Wait()
+	}()
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	var watchWG sync.WaitGroup
+	watchReady := make(chan struct{})
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		if werr := watchConfigDir(watchCtx, opts.ConfigPath, defaultWatchDebounce, watchReady, sup.handleConfigChanged); werr != nil && ctx.Err() == nil {
+			cleanErr := redactor.Error(werr)
+			fmt.Fprintf(logOut, "warning: config watcher stopped: %v\n", cleanErr)
+			_ = eventLogger.LogSystemEvent("config_watcher_error", cleanErr.Error())
+		}
+	}()
+	select {
+	case <-watchReady:
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+	}
+	defer func() {
+		cancelWatch()
+		watchWG.Wait()
 	}()
 
 	ctrlToken, err := generateBearerToken()
@@ -206,18 +236,22 @@ func (s *supervisor) currentRefreshInterval() time.Duration {
 func (s *supervisor) handleStatus(ctx context.Context) (*StatusSnapshot, error) {
 	s.stateMu.RLock()
 	inst := s.current
+	var cfg *config.Config
 	var missing []string
 	var subWarn string
+	var cfgWarn string
 	if inst != nil {
+		cfg = inst.cfg
 		missing = slices.Clone(inst.missingBridges)
 		subWarn = inst.subWarning
+		cfgWarn = inst.configWarning
 	}
 	s.stateMu.RUnlock()
 
-	if inst == nil {
+	if inst == nil || cfg == nil {
 		return nil, errors.New("service is restarting or shutting down")
 	}
-	return buildStatus(ctx, inst.cfg, missing, subWarn, inst.proc, inst.gateCtrl, s.redactor)
+	return buildStatus(ctx, cfg, missing, subWarn, cfgWarn, inst.proc, inst.gateCtrl, s.redactor)
 }
 
 func (s *supervisor) handleRestart(reqCtx context.Context) error {
@@ -238,7 +272,7 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 		}
 	}()
 
-	cfg, parsedSub, fromRemote, subWarn, err := s.prepareInputs(bootCtx)
+	cfg, rawHash, parsedSub, fromRemote, subWarn, err := s.prepareInputs(bootCtx)
 	if err != nil {
 		_ = s.eventLogger.LogSystemEvent("restart_error", err.Error())
 		return s.redactor.Error(err)
@@ -260,6 +294,9 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 		_ = s.eventLogger.LogSystemEvent("restart_error", err.Error())
 		return s.redactor.Error(err)
 	}
+	s.lastConfigHash = rawHash
+	s.hasConfigHash = true
+	s.hasBadConfigHash = false
 	s.stateMu.Lock()
 	s.current = inst
 	s.stateMu.Unlock()
@@ -326,8 +363,12 @@ func (s *supervisor) refreshSubscription(reqCtx context.Context, source string) 
 
 	s.stateMu.RLock()
 	inst := s.current
+	var cfg *config.Config
+	if inst != nil {
+		cfg = inst.cfg
+	}
 	s.stateMu.RUnlock()
-	if inst == nil {
+	if inst == nil || cfg == nil {
 		return nil, errors.New("service is restarting or shutting down")
 	}
 
@@ -342,7 +383,7 @@ func (s *supervisor) refreshSubscription(reqCtx context.Context, source string) 
 	}()
 
 	subClient := &http.Client{Timeout: 30 * time.Second}
-	parsedSub, err := sub.Fetch(fetchCtx, subClient, inst.cfg.Subscription.URL)
+	parsedSub, err := sub.Fetch(fetchCtx, subClient, cfg.Subscription.URL)
 	if err != nil {
 		cleanErr := s.redactor.Error(err)
 		warnMsg := fmt.Sprintf("subscription refresh failed (%s); keeping cached copy", cleanErr.Error())
@@ -353,8 +394,8 @@ func (s *supervisor) refreshSubscription(reqCtx context.Context, source string) 
 	}
 	registerSubscriptionSecrets(s.redactor, parsedSub)
 
-	bridges, missing := sub.SelectBridges(parsedSub, inst.cfg.Bridges)
-	mihomoYAML, err := mihomo.BuildConfig(inst.cfg, bridges, inst.proc.ControllerAddr(), inst.proc.Secret(), inst.probeCfg)
+	bridges, missing := sub.SelectBridges(parsedSub, cfg.Bridges)
+	mihomoYAML, err := mihomo.BuildConfig(cfg, bridges, inst.proc.ControllerAddr(), inst.proc.Secret(), inst.probeCfg)
 	if err != nil {
 		cleanErr := s.redactor.Error(err)
 		warnMsg := fmt.Sprintf("subscription reload build failed (%s); keeping cached copy", cleanErr.Error())
@@ -388,6 +429,7 @@ func (s *supervisor) refreshSubscription(reqCtx context.Context, source string) 
 
 	s.stateMu.Lock()
 	if s.current == inst {
+		inst.parsedSub = parsedSub
 		inst.missingBridges = slices.Clone(missing)
 		inst.subWarning = ""
 	}
@@ -413,25 +455,257 @@ func (s *supervisor) setSubWarning(inst *runtimeInstance, warnMsg string) {
 	}
 }
 
+func (s *supervisor) setConfigWarning(inst *runtimeInstance, warnMsg string) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.current == inst {
+		inst.configWarning = warnMsg
+	}
+}
+
+func (s *supervisor) handleConfigChanged() {
+	if s.rootCtx.Err() != nil {
+		return
+	}
+	_ = s.reloadConfigFromDisk(s.rootCtx)
+}
+
+func (s *supervisor) reloadConfigFromDisk(ctx context.Context) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if s.rootCtx.Err() != nil {
+		return errors.New("service is shutting down")
+	}
+
+	s.stateMu.RLock()
+	inst := s.current
+	var oldCfg *config.Config
+	var prevSub *sub.Subscription
+	var subWarn string
+	var curCfgWarn string
+	if inst != nil {
+		oldCfg = inst.cfg
+		prevSub = inst.parsedSub
+		subWarn = inst.subWarning
+		curCfgWarn = inst.configWarning
+	}
+	s.stateMu.RUnlock()
+	if inst == nil || oldCfg == nil {
+		return errors.New("service is restarting or shutting down")
+	}
+
+	rawCfg, readErr := readStableFile(s.configPath)
+	if readErr != nil {
+		cleanErr := s.redactor.Error(readErr)
+		warnMsg := fmt.Sprintf("config reload failed (%s); keeping previous configuration", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("config_reload_error", warnMsg)
+		s.setConfigWarning(inst, warnMsg)
+		return cleanErr
+	}
+
+	sum := sha256.Sum256(rawCfg)
+	if s.hasConfigHash && sum == s.lastConfigHash && curCfgWarn == "" {
+		return nil
+	}
+	if s.hasBadConfigHash && sum == s.lastBadConfigHash && curCfgWarn != "" {
+		return nil
+	}
+
+	// Register raw YAML secrets BEFORE parsing/validating so syntax or validation errors never leak credentials or URLs.
+	s.redactor.AddFromRawYAML(rawCfg)
+
+	newCfg, err := config.Parse(rawCfg)
+	if err != nil {
+		cleanErr := s.redactor.Error(err)
+		warnMsg := fmt.Sprintf("config reload failed (%s); keeping previous configuration", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("config_reload_error", warnMsg)
+		s.setConfigWarning(inst, warnMsg)
+		s.lastBadConfigHash = sum
+		s.hasBadConfigHash = true
+		return cleanErr
+	}
+	registerConfigSecrets(s.redactor, newCfg)
+
+	diff := diffSlots(oldCfg.Slots, newCfg.Slots)
+	stopNames := make([]string, 0, len(diff.Modified)+len(diff.Removed))
+	stopNames = append(stopNames, diff.ModifiedNames()...)
+	stopNames = append(stopNames, diff.RemovedNames()...)
+
+	// Stop old check goroutines and pre-lock modified/removed slots BEFORE reloading Mihomo
+	// so no stale geo check can unlock a changed route and unchanged slots stay undisturbed.
+	inst.gateCtrl.StopSlots(stopNames)
+	ctrlCtx, cancelCtrl := context.WithTimeout(ctx, 10*time.Second)
+	for _, name := range stopNames {
+		if lockErr := inst.proc.SetSlotGate(ctrlCtx, name, false); lockErr != nil && ctx.Err() == nil {
+			fmt.Fprintf(s.logOut, "warning: pre-lock slot %q failed during reload: %v\n", name, s.redactor.Error(lockErr))
+		}
+		if closeErr := inst.proc.CloseSlotConnections(ctrlCtx, name); closeErr != nil && ctx.Err() == nil {
+			fmt.Fprintf(s.logOut, "warning: close connections for slot %q failed during reload: %v\n", name, s.redactor.Error(closeErr))
+		}
+	}
+	cancelCtrl()
+	inst.gateCtrl.MarkSlotsChecking(diff.Modified)
+
+	parsedSub := prevSub
+	fromRemote := false
+	if newCfg.Subscription.URL != oldCfg.Subscription.URL {
+		fetchCtx, cancelFetch := context.WithTimeout(ctx, 20*time.Second)
+		subClient := &http.Client{Timeout: 20 * time.Second}
+		fetchedSub, fetchErr := sub.Fetch(fetchCtx, subClient, newCfg.Subscription.URL)
+		cancelFetch()
+		if fetchErr != nil {
+			cleanErr := s.redactor.Error(fetchErr)
+			subWarn = fmt.Sprintf("subscription fetch failed (%s); keeping previous subscription", cleanErr.Error())
+			fmt.Fprintf(s.logOut, "warning: %s\n", subWarn)
+			_ = s.eventLogger.LogSystemEvent("subscription_fetch_error", subWarn)
+			if parsedSub == nil {
+				if cachedSub, cacheErr := sub.LoadFile(subCachePath(s.stateDir)); cacheErr == nil {
+					parsedSub = cachedSub
+					registerSubscriptionSecrets(s.redactor, parsedSub)
+				}
+			}
+		} else {
+			parsedSub = fetchedSub
+			registerSubscriptionSecrets(s.redactor, parsedSub)
+			subWarn = ""
+			fromRemote = true
+		}
+	}
+	if parsedSub == nil {
+		parsedSub = &sub.Subscription{}
+	}
+
+	bridges, missing := sub.SelectBridges(parsedSub, newCfg.Bridges)
+	mihomoYAML, err := mihomo.BuildConfig(newCfg, bridges, inst.proc.ControllerAddr(), inst.proc.Secret(), inst.probeCfg)
+	if err != nil {
+		cleanErr := s.redactor.Error(err)
+		warnMsg := fmt.Sprintf("config reload build failed (%s); keeping previous configuration", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("config_reload_error", warnMsg)
+		s.setConfigWarning(inst, warnMsg)
+		s.recoverAbortedSlotChecks(oldCfg, diff, inst)
+		return cleanErr
+	}
+
+	reloadCtx, cancelReload := context.WithTimeout(ctx, 15*time.Second)
+	err = inst.proc.ReloadConfig(reloadCtx, mihomoYAML)
+	cancelReload()
+	if err != nil {
+		cleanErr := s.redactor.Error(err)
+		warnMsg := fmt.Sprintf("config reload apply failed (%s); keeping previous configuration", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("config_reload_error", warnMsg)
+		s.setConfigWarning(inst, warnMsg)
+		s.recoverAbortedSlotChecks(oldCfg, diff, inst)
+		return cleanErr
+	}
+
+	if fromRemote {
+		if saveErr := sub.SaveFile(subCachePath(s.stateDir), parsedSub); saveErr != nil {
+			fmt.Fprintf(s.logOut, "warning: save subscription cache failed: %v\n", s.redactor.Error(saveErr))
+			_ = s.eventLogger.LogSystemEvent("subscription_cache_error", s.redactor.String(saveErr.Error()))
+		}
+	}
+
+	for _, name := range missing {
+		msg := fmt.Sprintf("configured bridge %q not found in subscription", name)
+		fmt.Fprintf(s.logOut, "warning: %s\n", msg)
+		_ = s.eventLogger.LogSystemEvent("bridge_missing", msg)
+	}
+
+	inst.gateCtrl.ApplyReload(newCfg, diff)
+
+	s.stateMu.Lock()
+	if s.current == inst {
+		inst.cfg = newCfg
+		inst.parsedSub = parsedSub
+		inst.missingBridges = slices.Clone(missing)
+		inst.subWarning = subWarn
+		inst.configWarning = ""
+	}
+	s.stateMu.Unlock()
+
+	s.lastConfigHash = sum
+	s.hasConfigHash = true
+	s.hasBadConfigHash = false
+
+	if newCfg.Subscription.RefreshInterval != oldCfg.Subscription.RefreshInterval {
+		select {
+		case <-s.resetSubTimerCh:
+		default:
+		}
+		select {
+		case s.resetSubTimerCh <- newCfg.Subscription.RefreshInterval:
+		default:
+		}
+	}
+
+	msg := fmt.Sprintf("config reloaded: %d slot(s), %d bridge(s) (unchanged=%d, modified=%d, added=%d, removed=%d)",
+		len(newCfg.Slots), len(bridges), len(diff.Unchanged), len(diff.Modified), len(diff.Added), len(diff.Removed))
+	fmt.Fprintln(s.logOut, msg)
+	_ = s.eventLogger.LogSystemEvent("config_reloaded", msg)
+	return nil
+}
+
+func (s *supervisor) recoverAbortedSlotChecks(oldCfg *config.Config, diff slotDiff, inst *runtimeInstance) {
+	if len(diff.Modified) == 0 && len(diff.Removed) == 0 {
+		return
+	}
+	// Restore check loops for slots stopped before a failed ReloadConfig so oldCfg keeps running cleanly.
+	oldByName := make(map[string]config.SlotConfig, len(oldCfg.Slots))
+	for _, sl := range oldCfg.Slots {
+		oldByName[sl.Name] = sl
+	}
+	var restore []config.SlotConfig
+	for _, m := range diff.Modified {
+		if oldSl, ok := oldByName[m.Name]; ok {
+			restore = append(restore, oldSl)
+		}
+	}
+	for _, r := range diff.Removed {
+		if oldSl, ok := oldByName[r.Name]; ok {
+			restore = append(restore, oldSl)
+		}
+	}
+	inst.gateCtrl.ApplyReload(oldCfg, slotDiff{
+		Unchanged: diff.Unchanged,
+		Modified:  restore,
+	})
+}
+
 func (s *supervisor) bootInstance(ctx context.Context) (*runtimeInstance, error) {
-	cfg, parsedSub, fromRemote, subWarn, err := s.prepareInputs(ctx)
+	cfg, rawHash, parsedSub, fromRemote, subWarn, err := s.prepareInputs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.startInstance(ctx, cfg, parsedSub, fromRemote, subWarn)
+	inst, err := s.startInstance(ctx, cfg, parsedSub, fromRemote, subWarn)
+	if err != nil {
+		return nil, err
+	}
+	s.lastConfigHash = rawHash
+	s.hasConfigHash = true
+	s.hasBadConfigHash = false
+	return inst, nil
 }
 
 func subCachePath(stateDir string) string {
 	return filepath.Join(stateDir, "subscription.yaml")
 }
 
-func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, *sub.Subscription, bool, string, error) {
-	if rawCfg, readErr := os.ReadFile(s.configPath); readErr == nil {
-		s.redactor.AddFromRawYAML(rawCfg)
+func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, [32]byte, *sub.Subscription, bool, string, error) {
+	rawCfg, readErr := os.ReadFile(s.configPath)
+	if readErr != nil {
+		return nil, [32]byte{}, nil, false, "", s.redactor.Error(fmt.Errorf("read config: %w", readErr))
 	}
-	cfg, err := config.LoadFile(s.configPath)
+	s.redactor.AddFromRawYAML(rawCfg)
+	rawHash := sha256.Sum256(rawCfg)
+
+	cfg, err := config.Parse(rawCfg)
 	if err != nil {
-		return nil, nil, false, "", s.redactor.Error(err)
+		return nil, [32]byte{}, nil, false, "", s.redactor.Error(err)
 	}
 	registerConfigSecrets(s.redactor, cfg)
 
@@ -444,16 +718,16 @@ func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, *sub.Su
 
 		cachedSub, cacheErr := sub.LoadFile(subCachePath(s.stateDir))
 		if cacheErr != nil {
-			return nil, nil, false, "", fetchErr
+			return nil, [32]byte{}, nil, false, "", fetchErr
 		}
 		registerSubscriptionSecrets(s.redactor, cachedSub)
 		warnMsg := fmt.Sprintf("subscription fetch failed (%s); using cached local copy", fetchErr.Error())
 		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
 		_ = s.eventLogger.LogSystemEvent("subscription_cache_fallback", warnMsg)
-		return cfg, cachedSub, false, warnMsg, nil
+		return cfg, rawHash, cachedSub, false, warnMsg, nil
 	}
 	registerSubscriptionSecrets(s.redactor, parsedSub)
-	return cfg, parsedSub, true, "", nil
+	return cfg, rawHash, parsedSub, true, "", nil
 }
 
 func (s *supervisor) startInstance(ctx context.Context, cfg *config.Config, parsedSub *sub.Subscription, fromRemote bool, subWarn string) (*runtimeInstance, error) {
@@ -515,6 +789,7 @@ func (s *supervisor) startInstance(ctx context.Context, cfg *config.Config, pars
 
 	inst := &runtimeInstance{
 		cfg:            cfg,
+		parsedSub:      parsedSub,
 		probeCfg:       probeCfg,
 		missingBridges: slices.Clone(missing),
 		subWarning:     subWarn,
