@@ -41,6 +41,10 @@ type SlotState struct {
 	LastCheck       time.Time           `json:"last_check,omitempty"`
 	ExitIP          string              `json:"exit_ip,omitempty"`
 	Services        []geo.ServiceResult `json:"services,omitempty"`
+	// GateError reports a failed Mihomo gate switch or connection close; it is retried every check.
+	GateError string `json:"gate_error,omitempty"`
+	// closePending is set while a block has been applied but dropping open connections failed.
+	closePending bool
 }
 
 // GateController runs initial and periodic country checks for all slots and controls Mihomo gates.
@@ -326,6 +330,11 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		return
 	}
 
+	g.applyDecision(ctx, slot, dec, bridgeCheckURL)
+}
+
+// applyDecision makes Mihomo's gate and the live slot state follow a country-check decision.
+func (g *GateController) applyDecision(ctx context.Context, slot config.SlotConfig, dec geo.Decision, bridgeCheckURL string) {
 	now := time.Now().UTC()
 
 	g.mu.RLock()
@@ -337,14 +346,13 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 	checkedBefore := !cur.LastCheck.IsZero()
 	prevOpen := cur.GateOpen
 	prevReason := cur.BlockReason
+	closePending := cur.closePending
 	g.mu.RUnlock()
 
 	if dec.Allow {
 		if !prevOpen || !checkedBefore {
 			if err := g.proc.SetSlotGate(ctx, slot.Name, true); err != nil {
-				if ctx.Err() == nil && g.logOut != nil {
-					fmt.Fprintf(g.logOut, "warning: unlock slot %q failed: %v\n", slot.Name, err)
-				}
+				g.recordGateFailure(ctx, slot.Name, fmt.Sprintf("failed to open slot gate: %v", err))
 				return
 			}
 		}
@@ -357,6 +365,8 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		st.State = "open"
 		st.GateOpen = true
 		st.BlockReason = ""
+		st.GateError = ""
+		st.closePending = false
 		st.LastCheck = now
 		st.ExitIP = dec.ExitIP
 		st.Services = slices.Clone(dec.Results)
@@ -379,22 +389,32 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 	}
 
 	// Block slot: flip gate to REJECT first, then drop active connections on this slot.
+	// Neither step may be recorded as done unless Mihomo confirmed it, so a failure leaves the
+	// state describing reality and the next check retries.
 	if prevOpen || !checkedBefore {
 		if err := g.proc.SetSlotGate(ctx, slot.Name, false); err != nil {
-			if ctx.Err() == nil && g.logOut != nil {
-				fmt.Fprintf(g.logOut, "warning: block slot %q failed: %v\n", slot.Name, err)
-			}
+			g.recordGateFailure(ctx, slot.Name, fmt.Sprintf("failed to block slot gate: %v", err))
 			return
 		}
-		if err := g.proc.CloseSlotConnections(ctx, slot.Name); err != nil && ctx.Err() == nil && g.logOut != nil {
-			fmt.Fprintf(g.logOut, "warning: close connections for slot %q failed: %v\n", slot.Name, err)
+		closePending = true
+	}
+	gateError := ""
+	if closePending {
+		if err := g.proc.CloseSlotConnections(ctx, slot.Name); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			gateError = g.redactText(fmt.Sprintf("failed to close active connections: %v", err))
+			if g.logOut != nil {
+				fmt.Fprintf(g.logOut, "warning: close connections for slot %q: %s\n", slot.Name, gateError)
+			}
+		} else {
+			closePending = false
 		}
 	}
 
 	reason := g.diagnoseFailureReason(ctx, slot, dec, bridgeCheckURL)
-	if g.redactor != nil {
-		reason = g.redactor.String(reason)
-	}
+	reason = g.redactText(reason)
 
 	g.mu.Lock()
 	st, exists := g.states[slot.Name]
@@ -405,6 +425,8 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 	st.State = "blocked"
 	st.GateOpen = false
 	st.BlockReason = reason
+	st.GateError = gateError
+	st.closePending = closePending
 	st.LastCheck = now
 	st.ExitIP = dec.ExitIP
 	st.Services = slices.Clone(dec.Results)
@@ -423,6 +445,33 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		}); err != nil && g.logOut != nil {
 			fmt.Fprintf(g.logOut, "warning: write proxy-bridge.log: %v\n", err)
 		}
+	}
+}
+
+func (g *GateController) redactText(s string) string {
+	if g.redactor == nil {
+		return s
+	}
+	return g.redactor.String(s)
+}
+
+// recordGateFailure leaves the slot state as it was (so the next check retries the switch) and
+// surfaces the failure in status and the log.
+func (g *GateController) recordGateFailure(ctx context.Context, slotName, msg string) {
+	if ctx.Err() != nil {
+		return
+	}
+	msg = g.redactText(msg)
+	g.mu.Lock()
+	if st, ok := g.states[slotName]; ok {
+		st.GateError = msg
+	}
+	g.mu.Unlock()
+	if g.logOut != nil {
+		fmt.Fprintf(g.logOut, "warning: slot %q: %s\n", slotName, msg)
+	}
+	if err := g.logger.LogSlotEvent(SlotLogEvent{Event: "slot_gate_error", Slot: slotName, Reason: msg}); err != nil && g.logOut != nil {
+		fmt.Fprintf(g.logOut, "warning: write proxy-bridge.log: %v\n", err)
 	}
 }
 

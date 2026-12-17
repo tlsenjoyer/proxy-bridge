@@ -160,6 +160,9 @@ func FormatStatus(st *StatusSnapshot) string {
 		if s.BlockReason != "" {
 			fmt.Fprintf(&b, "      Причина блокировки слота: %s\n", s.BlockReason)
 		}
+		if s.GateError != "" {
+			fmt.Fprintf(&b, "      Ошибка управления шлюзом слота: %s\n", s.GateError)
+		}
 		if s.LastCheck.IsZero() {
 			b.WriteString("      Последняя проверка: не выполнялась\n")
 		} else {
