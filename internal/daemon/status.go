@@ -36,6 +36,7 @@ func buildStatus(
 	cfg *config.Config,
 	missingBridges []string,
 	subWarning string,
+	configWarning string,
 	proc *mihomo.Process,
 	gateCtrl *GateController,
 	redactor *redact.Redactor,
@@ -100,6 +101,9 @@ func buildStatus(
 	}
 
 	var warnings []string
+	if configWarning != "" {
+		warnings = append(warnings, redactor.String(configWarning))
+	}
 	if subWarning != "" {
 		warnings = append(warnings, redactor.String(subWarning))
 	}

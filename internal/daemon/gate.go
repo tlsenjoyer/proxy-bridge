@@ -16,6 +16,19 @@ import (
 
 const defaultGeoRequestTimeout = 10 * time.Second
 
+type gateBackend interface {
+	SetSlotGate(ctx context.Context, slotName string, allow bool) error
+	CloseSlotConnections(ctx context.Context, slotName string) error
+	ProxyStatuses(ctx context.Context) (selected string, proxies map[string]mihomo.ProxyInfo, err error)
+	TestProxyDelay(ctx context.Context, proxyName, checkURL string, timeout time.Duration) (int, error)
+}
+
+type slotRunner struct {
+	cancel       context.CancelFunc
+	done         chan struct{}
+	resetTimerCh chan time.Duration
+}
+
 // SlotState captures the live country-gate state of a single slot (exposed for status).
 type SlotState struct {
 	Name            string              `json:"name"`
@@ -32,22 +45,24 @@ type SlotState struct {
 
 // GateController runs initial and periodic country checks for all slots and controls Mihomo gates.
 type GateController struct {
-	proc           *mihomo.Process
-	probeAddr      string
-	probeSecret    string
+	proc        gateBackend
+	probeAddr   string
+	probeSecret string
+	logger      *EventLogger
+	logOut      io.Writer
+	redactor    *redact.Redactor
+
+	mu             sync.RWMutex
+	baseCtx        context.Context
 	bridgeCheckURL string
 	services       []string
 	interval       time.Duration
 	slots          []config.SlotConfig
-	logger         *EventLogger
-	logOut         io.Writer
-	redactor       *redact.Redactor
-
-	mu        sync.RWMutex
-	states    map[string]*SlotState
-	slotOrder []string
-	wg        sync.WaitGroup
-	initWG    sync.WaitGroup
+	states         map[string]*SlotState
+	slotOrder      []string
+	runners        map[string]*slotRunner
+	wg             sync.WaitGroup
+	initWG         sync.WaitGroup
 }
 
 // NewGateController constructs a GateController with all slots initialized as blocked until their first check passes.
@@ -59,18 +74,21 @@ func NewGateController(
 	logOut io.Writer,
 	redactor *redact.Redactor,
 ) *GateController {
+	return newGateControllerWithBackend(proc, probe, cfg, logger, logOut, redactor)
+}
+
+func newGateControllerWithBackend(
+	proc gateBackend,
+	probe mihomo.ProbeConfig,
+	cfg *config.Config,
+	logger *EventLogger,
+	logOut io.Writer,
+	redactor *redact.Redactor,
+) *GateController {
 	states := make(map[string]*SlotState, len(cfg.Slots))
 	order := make([]string, 0, len(cfg.Slots))
 	for _, s := range cfg.Slots {
-		states[s.Name] = &SlotState{
-			Name:            s.Name,
-			Port:            s.Port,
-			Egress:          s.ParsedEgress.Redacted(),
-			ExpectedCountry: s.Country,
-			State:           "checking",
-			GateOpen:        false,
-			BlockReason:     "initial country check pending",
-		}
+		states[s.Name] = newCheckingSlotState(s)
 		order = append(order, s.Name)
 	}
 	return &GateController{
@@ -86,18 +104,139 @@ func NewGateController(
 		redactor:       redactor,
 		states:         states,
 		slotOrder:      order,
+		runners:        make(map[string]*slotRunner, len(cfg.Slots)),
+	}
+}
+
+func newCheckingSlotState(s config.SlotConfig) *SlotState {
+	return &SlotState{
+		Name:            s.Name,
+		Port:            s.Port,
+		Egress:          s.ParsedEgress.Redacted(),
+		ExpectedCountry: s.Country,
+		State:           "checking",
+		GateOpen:        false,
+		BlockReason:     "initial country check pending",
 	}
 }
 
 // Start launches per-slot country-check loops (initial check immediately, then periodic).
 func (g *GateController) Start(ctx context.Context) {
-	for _, slot := range g.slots {
-		g.wg.Add(1)
+	g.mu.Lock()
+	g.baseCtx = ctx
+	initialSlots := slices.Clone(g.slots)
+	for _, slot := range initialSlots {
 		g.initWG.Add(1)
-		go func(s config.SlotConfig) {
-			defer g.wg.Done()
-			g.runSlotLoop(ctx, s)
-		}(slot)
+		g.startSlotLocked(slot, true)
+	}
+	g.mu.Unlock()
+}
+
+func (g *GateController) startSlotLocked(slot config.SlotConfig, isInitial bool) {
+	parentCtx := g.baseCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if prev, ok := g.runners[slot.Name]; ok {
+		prev.cancel()
+	}
+	slotCtx, cancel := context.WithCancel(parentCtx)
+	runner := &slotRunner{
+		cancel:       cancel,
+		done:         make(chan struct{}),
+		resetTimerCh: make(chan time.Duration, 1),
+	}
+	g.runners[slot.Name] = runner
+	g.wg.Add(1)
+	go func(s config.SlotConfig, r *slotRunner, init bool) {
+		defer g.wg.Done()
+		g.runSlotLoop(slotCtx, s, r, init)
+	}(slot, runner, isInitial)
+}
+
+// StopSlots cancels the check goroutines for the named slots and waits for them to exit
+// so no stale in-flight country check can unlock a modified or removed slot.
+func (g *GateController) StopSlots(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	var waitChs []chan struct{}
+	g.mu.Lock()
+	for _, name := range names {
+		if r, ok := g.runners[name]; ok {
+			r.cancel()
+			waitChs = append(waitChs, r.done)
+			delete(g.runners, name)
+		}
+	}
+	g.mu.Unlock()
+
+	for _, ch := range waitChs {
+		<-ch
+	}
+}
+
+// MarkSlotsChecking resets the live state of modified slots to checking/blocked prior to hot-reloading Mihomo.
+func (g *GateController) MarkSlotsChecking(slots []config.SlotConfig) {
+	if len(slots) == 0 {
+		return
+	}
+	g.mu.Lock()
+	for _, s := range slots {
+		g.states[s.Name] = newCheckingSlotState(s)
+	}
+	g.mu.Unlock()
+}
+
+// ApplyReload updates GateController after a successful Mihomo ReloadConfig:
+// unchanged slots stay open/running uninterrupted (with updated interval/services),
+// removed slots are dropped, and modified/added slots begin fresh checks from checking/blocked state.
+func (g *GateController) ApplyReload(newCfg *config.Config, diff slotDiff) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	intervalChanged := g.interval != newCfg.CountryCheck.Interval
+	g.bridgeCheckURL = newCfg.BridgeCheck.URL
+	g.services = slices.Clone(newCfg.CountryCheck.Services)
+	g.interval = newCfg.CountryCheck.Interval
+
+	for _, rem := range diff.Removed {
+		if r, ok := g.runners[rem.Name]; ok {
+			r.cancel()
+			delete(g.runners, rem.Name)
+		}
+		delete(g.states, rem.Name)
+	}
+
+	newOrder := make([]string, 0, len(newCfg.Slots))
+	for _, s := range newCfg.Slots {
+		newOrder = append(newOrder, s.Name)
+	}
+	g.slotOrder = newOrder
+	g.slots = slices.Clone(newCfg.Slots)
+
+	if intervalChanged {
+		for _, unc := range diff.Unchanged {
+			if r, ok := g.runners[unc.Name]; ok {
+				select {
+				case <-r.resetTimerCh:
+				default:
+				}
+				select {
+				case r.resetTimerCh <- newCfg.CountryCheck.Interval:
+				default:
+				}
+			}
+		}
+	}
+
+	for _, mod := range diff.Modified {
+		g.states[mod.Name] = newCheckingSlotState(mod)
+		g.startSlotLocked(mod, false)
+	}
+	for _, add := range diff.Added {
+		g.states[add.Name] = newCheckingSlotState(add)
+		g.startSlotLocked(add, false)
 	}
 }
 
@@ -127,7 +266,10 @@ func (g *GateController) Snapshot() []SlotState {
 	defer g.mu.RUnlock()
 	out := make([]SlotState, 0, len(g.slotOrder))
 	for _, name := range g.slotOrder {
-		st := g.states[name]
+		st, ok := g.states[name]
+		if !ok {
+			continue
+		}
 		cp := *st
 		cp.Services = slices.Clone(st.Services)
 		out = append(out, cp)
@@ -135,17 +277,34 @@ func (g *GateController) Snapshot() []SlotState {
 	return out
 }
 
-func (g *GateController) runSlotLoop(ctx context.Context, slot config.SlotConfig) {
-	g.checkAndApply(ctx, slot)
-	g.initWG.Done()
+func (g *GateController) getCheckSettings() (services []string, bridgeCheckURL string, interval time.Duration) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return slices.Clone(g.services), g.bridgeCheckURL, g.interval
+}
 
-	ticker := time.NewTicker(g.interval)
+func (g *GateController) runSlotLoop(ctx context.Context, slot config.SlotConfig, r *slotRunner, isInitial bool) {
+	defer close(r.done)
+	g.checkAndApply(ctx, slot)
+	if isInitial {
+		g.initWG.Done()
+	}
+
+	_, _, interval := g.getCheckSettings()
+	if interval <= 0 {
+		interval = config.DefaultCountryCheckInt
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case newInterval := <-r.resetTimerCh:
+			if newInterval > 0 {
+				ticker.Reset(newInterval)
+			}
 		case <-ticker.C:
 			g.checkAndApply(ctx, slot)
 		}
@@ -153,13 +312,14 @@ func (g *GateController) runSlotLoop(ctx context.Context, slot config.SlotConfig
 }
 
 func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConfig) {
+	services, bridgeCheckURL, _ := g.getCheckSettings()
 	dec := geo.CheckSlot(
 		ctx,
 		g.probeAddr,
 		"probe-"+slot.Name,
 		g.probeSecret,
 		slot.Country,
-		g.services,
+		services,
 		defaultGeoRequestTimeout,
 	)
 	if ctx.Err() != nil {
@@ -169,7 +329,11 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 	now := time.Now().UTC()
 
 	g.mu.RLock()
-	cur := g.states[slot.Name]
+	cur, ok := g.states[slot.Name]
+	if !ok {
+		g.mu.RUnlock()
+		return
+	}
 	checkedBefore := !cur.LastCheck.IsZero()
 	prevOpen := cur.GateOpen
 	prevReason := cur.BlockReason
@@ -185,7 +349,11 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 			}
 		}
 		g.mu.Lock()
-		st := g.states[slot.Name]
+		st, exists := g.states[slot.Name]
+		if !exists {
+			g.mu.Unlock()
+			return
+		}
 		st.State = "open"
 		st.GateOpen = true
 		st.BlockReason = ""
@@ -223,13 +391,17 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		}
 	}
 
-	reason := g.diagnoseFailureReason(ctx, slot, dec)
+	reason := g.diagnoseFailureReason(ctx, slot, dec, bridgeCheckURL)
 	if g.redactor != nil {
 		reason = g.redactor.String(reason)
 	}
 
 	g.mu.Lock()
-	st := g.states[slot.Name]
+	st, exists := g.states[slot.Name]
+	if !exists {
+		g.mu.Unlock()
+		return
+	}
 	st.State = "blocked"
 	st.GateOpen = false
 	st.BlockReason = reason
@@ -254,7 +426,7 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 	}
 }
 
-func (g *GateController) diagnoseFailureReason(ctx context.Context, slot config.SlotConfig, dec geo.Decision) string {
+func (g *GateController) diagnoseFailureReason(ctx context.Context, slot config.SlotConfig, dec geo.Decision, bridgeCheckURL string) string {
 	if dec.Reason != "no geo service determined country" {
 		return dec.Reason
 	}
@@ -288,7 +460,7 @@ func (g *GateController) diagnoseFailureReason(ctx context.Context, slot config.
 		return "all bridges unavailable"
 	}
 
-	if _, delayErr := g.proc.TestProxyDelay(ctx, "egress-"+slot.Name, g.bridgeCheckURL, 3*time.Second); delayErr != nil {
+	if _, delayErr := g.proc.TestProxyDelay(ctx, "egress-"+slot.Name, bridgeCheckURL, 3*time.Second); delayErr != nil {
 		return fmt.Sprintf("egress proxy %s failed over healthy bridge %q", slot.ParsedEgress.Redacted(), healthyBridge)
 	}
 	return dec.Reason
