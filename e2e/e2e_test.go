@@ -173,6 +173,28 @@ slots:
 	if out, err = exec.Command(bin, "check", "--config", badBridgeCheckPath).CombinedOutput(); err == nil {
 		t.Fatalf("expected check to fail on non-positive bridge_check.interval, output:\n%s", string(out))
 	}
+
+	badGeoPath := filepath.Join(dir, "bad-geo.yaml")
+	badGeoCfg := `
+subscription:
+  url: "https://example.com/sub"
+country_check:
+  services:
+    - "ftp://geo-u:geo-secret-pw@127.0.0.1/only-one"
+slots:
+  - name: "slot-1"
+    port: 21001
+    egress: "socks5://127.0.0.1:31001"
+    country: "US"
+`
+	if err := os.WriteFile(badGeoPath, []byte(badGeoCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err = exec.Command(bin, "check", "--config", badGeoPath).CombinedOutput(); err == nil {
+		t.Fatalf("expected check to fail on invalid country_check.services, output:\n%s", string(out))
+	} else if strings.Contains(string(out), "geo-secret-pw") {
+		t.Fatalf("check error leaked geo service secret: %s", string(out))
+	}
 }
 
 func TestRunE2EProtocolsSchemesFormsLoopbackAndCounters(t *testing.T) {
@@ -273,6 +295,11 @@ rules:
 	}))
 	defer healthSrv.Close()
 
+	geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.10", Country: "US"})
+	defer geo1.Close()
+	geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.10", Country: "US"})
+	defer geo2.Close()
+
 	// 5. Config covering all 3 schemes (socks5, http, https) and all 3 forms
 	slotPorts := reserveFreeLoopbackPorts(t, 9)
 	type slotSpec struct {
@@ -368,8 +395,8 @@ rules:
 	}
 
 	var cfgBuilder strings.Builder
-	cfgBuilder.WriteString(fmt.Sprintf("subscription:\n  url: %q\nbridges:\n  - \"bridge-main\"\nbridge_check:\n  url: %q\n  interval: \"1s\"\nslots:\n",
-		subSrv.URL+"/sub-secret", healthSrv.URL+"/generate_204"))
+	cfgBuilder.WriteString(fmt.Sprintf("subscription:\n  url: %q\nbridges:\n  - \"bridge-main\"\nbridge_check:\n  url: %q\n  interval: \"1s\"\ncountry_check:\n  interval: \"5m\"\n  services:\n    - %q\n    - %q\nslots:\n",
+		subSrv.URL+"/sub-secret", healthSrv.URL+"/generate_204", geo1.URL()+"/g1", geo2.URL()+"/g2"))
 	for _, s := range slots {
 		cfgBuilder.WriteString(fmt.Sprintf("  - name: %q\n    port: %d\n    egress: %q\n    country: \"US\"\n", s.name, s.port, s.egress))
 		if s.skipCertVerify {
@@ -417,9 +444,12 @@ rules:
 
 	// Wait until proxy-bridge logs ready and all slot ports accept TCP connections on 127.0.0.1
 	waitReadyLog(t, waitDone, outBuf)
+	slotNames := make([]string, 0, len(slots))
 	for _, s := range slots {
 		waitPortReady(t, fmt.Sprintf("127.0.0.1:%d", s.port), waitDone, outBuf)
+		slotNames = append(slotNames, s.name)
 	}
+	waitSlotsUnlocked(t, stateDir, slotNames, outBuf)
 
 	// Verify stale cache.db was deleted before start
 	if cacheData, err := os.ReadFile(staleCache); err == nil && string(cacheData) == "stale-cache" {
@@ -689,11 +719,21 @@ func TestBridgeFailoverOrderAndConfigurableBridgeCheck(t *testing.T) {
 	}
 	defer eg1.Close()
 
+	tracker := testkit.NewEgressTracker()
 	eg2, err := testkit.StartHTTPProxy("e2u", "e2p", false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	eg2.Label = "eg2"
+	eg2.Tracker = tracker
 	defer eg2.Close()
+
+	geo1 := testkit.StartGeoServerWithTracker(testkit.GeoRule{IP: "203.0.113.1", Country: "US"}, tracker)
+	geo1.SetForLabel("eg2", testkit.GeoRule{IP: "198.51.100.2", Country: "DE"})
+	defer geo1.Close()
+	geo2 := testkit.StartGeoServerWithTracker(testkit.GeoRule{IP: "203.0.113.1", Country: "US"}, tracker)
+	geo2.SetForLabel("eg2", testkit.GeoRule{IP: "198.51.100.2", Country: "DE"})
+	defer geo2.Close()
 
 	b1H, b1P := bridge1.HostPort()
 	b2H, b2P := bridge2.HostPort()
@@ -740,6 +780,11 @@ bridges:
 bridge_check:
   url: %q
   interval: "1s"
+country_check:
+  interval: "5m"
+  services:
+    - %q
+    - %q
 slots:
   - name: "slot-1"
     port: %d
@@ -750,10 +795,12 @@ slots:
     egress: %q
     country: "DE"
 `, subSrv.URL+"/sub", healthSrv.URL+"/custom-bridge-health",
+		geo1.URL()+"/g1", geo2.URL()+"/g2",
 		slotPorts[0], fmt.Sprintf("socks5://e1u:e1p@%s", eg1.Addr()),
 		slotPorts[1], fmt.Sprintf("http://e2u:e2p@%s", eg2.Addr()))
 
-	logs := startProxyBridgeForE2E(t, cfgYAML, slotPorts)
+	stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
+	waitSlotsUnlocked(t, stateDir, []string{"slot-1", "slot-2"}, logs)
 
 	// Verify Mihomo hits custom bridge_check.url
 	waitCondition(t, 5*time.Second, func() bool {
@@ -850,11 +897,21 @@ func TestAllBridgesDownAndZeroMatchingBridgesRejectWithoutDirectBypass(t *testin
 		}
 		defer eg1.Close()
 
+		tracker := testkit.NewEgressTracker()
 		eg2, err := testkit.StartHTTPProxy("e2u", "e2p", false)
 		if err != nil {
 			t.Fatal(err)
 		}
+		eg2.Label = "eg2"
+		eg2.Tracker = tracker
 		defer eg2.Close()
+
+		geo1 := testkit.StartGeoServerWithTracker(testkit.GeoRule{IP: "203.0.113.1", Country: "US"}, tracker)
+		geo1.SetForLabel("eg2", testkit.GeoRule{IP: "198.51.100.2", Country: "DE"})
+		defer geo1.Close()
+		geo2 := testkit.StartGeoServerWithTracker(testkit.GeoRule{IP: "203.0.113.1", Country: "US"}, tracker)
+		geo2.SetForLabel("eg2", testkit.GeoRule{IP: "198.51.100.2", Country: "DE"})
+		defer geo2.Close()
 
 		b1H, b1P := bridge1.HostPort()
 		b2H, b2P := bridge2.HostPort()
@@ -888,6 +945,11 @@ bridges:
 bridge_check:
   url: %q
   interval: "1s"
+country_check:
+  interval: "5m"
+  services:
+    - %q
+    - %q
 slots:
   - name: "slot-1"
     port: %d
@@ -898,10 +960,12 @@ slots:
     egress: %q
     country: "DE"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
+			geo1.URL()+"/g1", geo2.URL()+"/g2",
 			slotPorts[0], fmt.Sprintf("socks5://e1u:e1p@%s", eg1.Addr()),
 			slotPorts[1], fmt.Sprintf("http://e2u:e2p@%s", eg2.Addr()))
 
-		logs := startProxyBridgeForE2E(t, cfgYAML, slotPorts)
+		stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
+		waitSlotsUnlocked(t, stateDir, []string{"slot-1", "slot-2"}, logs)
 		slot1Addr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
 		slot2Addr := fmt.Sprintf("127.0.0.1:%d", slotPorts[1])
 
@@ -996,6 +1060,11 @@ proxies:
 			}))
 			defer subSrv.Close()
 
+			geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+			defer geo1.Close()
+			geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+			defer geo2.Close()
+
 			slotPorts := reserveFreeLoopbackPorts(t, 1)
 			cfgYAML := fmt.Sprintf(`
 subscription:
@@ -1004,12 +1073,18 @@ subscription:
 bridge_check:
   url: %q
   interval: "1s"
+country_check:
+  interval: "5m"
+  services:
+    - %q
+    - %q
 slots:
   - name: "slot-1"
     port: %d
     egress: %q
     country: "US"
 `, subSrv.URL+"/sub", tc.bridgesYAML, healthSrv.URL+"/health",
+				geo1.URL()+"/g1", geo2.URL()+"/g2",
 				slotPorts[0], fmt.Sprintf("socks5://e1u:e1p@%s", eg1.Addr()))
 
 			logs := startProxyBridgeForE2E(t, cfgYAML, slotPorts)
@@ -1076,6 +1151,11 @@ proxies:
 		}))
 		defer subSrv.Close()
 
+		geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+		defer geo1.Close()
+		geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+		defer geo2.Close()
+
 		slotPorts := reserveFreeLoopbackPorts(t, 1)
 		cfgYAML := fmt.Sprintf(`
 subscription:
@@ -1085,15 +1165,22 @@ bridges:
 bridge_check:
   url: %q
   interval: "1s"
+country_check:
+  interval: "5m"
+  services:
+    - %q
+    - %q
 slots:
   - name: "slot-udp"
     port: %d
     egress: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
+			geo1.URL()+"/g1", geo2.URL()+"/g2",
 			slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", egressUDP.Addr()))
 
-		logs := startProxyBridgeForE2E(t, cfgYAML, slotPorts)
+		stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
+		waitSlotsUnlocked(t, stateDir, []string{"slot-udp"}, logs)
 		slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
 
 		got, err := testkit.UDPEchoThroughSOCKS5(slotAddr, targetHost, targetPort, []byte("hello-udp-ok"), 3*time.Second)
@@ -1150,6 +1237,11 @@ proxies:
 		}))
 		defer subSrv.Close()
 
+		geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+		defer geo1.Close()
+		geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+		defer geo2.Close()
+
 		slotPorts := reserveFreeLoopbackPorts(t, 1)
 		cfgYAML := fmt.Sprintf(`
 subscription:
@@ -1159,15 +1251,22 @@ bridges:
 bridge_check:
   url: %q
   interval: "1s"
+country_check:
+  interval: "5m"
+  services:
+    - %q
+    - %q
 slots:
   - name: "slot-http-egress"
     port: %d
     egress: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
+			geo1.URL()+"/g1", geo2.URL()+"/g2",
 			slotPorts[0], fmt.Sprintf("http://hu:hp@%s", egressHTTP.Addr()))
 
-		startProxyBridgeForE2E(t, cfgYAML, slotPorts)
+		stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
+		waitSlotsUnlocked(t, stateDir, []string{"slot-http-egress"}, logs)
 		slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
 
 		if resp, err := testkit.UDPEchoThroughSOCKS5(slotAddr, targetHost, targetPort, []byte("no-udp-http"), 800*time.Millisecond); err == nil {
@@ -1224,6 +1323,11 @@ proxies:
 				}))
 				defer subSrv.Close()
 
+				geo1 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+				defer geo1.Close()
+				geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
+				defer geo2.Close()
+
 				slotPorts := reserveFreeLoopbackPorts(t, 1)
 				cfgYAML := fmt.Sprintf(`
 subscription:
@@ -1233,15 +1337,22 @@ bridges:
 bridge_check:
   url: %q
   interval: "1s"
+country_check:
+  interval: "5m"
+  services:
+    - %q
+    - %q
 slots:
   - name: "slot-noudp-bridge"
     port: %d
     egress: %q
     country: "US"
 `, subSrv.URL+"/sub", healthSrv.URL+"/health",
+					geo1.URL()+"/g1", geo2.URL()+"/g2",
 					slotPorts[0], fmt.Sprintf("socks5://eu:ep@%s", egressUDP.Addr()))
 
-				startProxyBridgeForE2E(t, cfgYAML, slotPorts)
+				stateDir, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
+				waitSlotsUnlocked(t, stateDir, []string{"slot-noudp-bridge"}, logs)
 				slotAddr := fmt.Sprintf("127.0.0.1:%d", slotPorts[0])
 
 				if resp, err := testkit.UDPEchoThroughSOCKS5(slotAddr, targetHost, targetPort, []byte("no-udp-bridge"), 800*time.Millisecond); err == nil {
@@ -1258,46 +1369,27 @@ slots:
 
 func startProxyBridgeForE2E(t *testing.T, cfgYAML string, slotPorts []int) *syncBuffer {
 	t.Helper()
-	bin := buildProxyBridgeBinary(t, "")
-	mihomoBin := findMihomoBinary(t)
+	_, logs := startProxyBridgeWithState(t, cfgYAML, slotPorts)
+	return logs
+}
 
-	workDir := t.TempDir()
-	cfgPath := filepath.Join(workDir, "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, bin, "run", "--config", cfgPath, "--state-dir", filepath.Join(workDir, "state"), "--mihomo-bin", mihomoBin)
-	outBuf := &syncBuffer{}
-	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
-	if err := cmd.Start(); err != nil {
-		cancel()
-		t.Fatalf("start proxy-bridge: %v", err)
-	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
-
-	t.Cleanup(func() {
-		if runtime.GOOS != "windows" && cmd.Process != nil {
-			_ = cmd.Process.Signal(os.Interrupt)
-		} else {
-			cancel()
+func waitSlotsUnlocked(t *testing.T, stateDir string, slots []string, logs *syncBuffer) {
+	t.Helper()
+	waitCondition(t, 10*time.Second, func() bool {
+		events := readLogEvents(t, stateDir)
+		unlocked := make(map[string]bool, len(slots))
+		for _, ev := range events {
+			if ev.Event == "slot_unlocked" {
+				unlocked[ev.Slot] = true
+			}
 		}
-		select {
-		case <-waitDone:
-		case <-time.After(5 * time.Second):
-			cancel()
-			<-waitDone
+		for _, s := range slots {
+			if !unlocked[s] {
+				return false
+			}
 		}
-	})
-
-	waitReadyLog(t, waitDone, outBuf)
-	for _, p := range slotPorts {
-		waitPortReady(t, fmt.Sprintf("127.0.0.1:%d", p), waitDone, outBuf)
-	}
-	return outBuf
+		return true
+	}, fmt.Sprintf("timed out waiting for slots %v to unlock; logs:\n%s", slots, logs.String()))
 }
 
 func httpGetViaSlot(slotAddr, targetURL string) (string, int, error) {
