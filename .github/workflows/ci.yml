@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Fetch and verify Mihomo binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="${RUNNER_TEMP}/mihomo-bin"
+          go run ./cmd/fetch-mihomo -out-dir "${bin_dir}"
+          bin_path="${bin_dir}/proxy-bridge-mihomo"
+          "${bin_path}" -v
+          echo "PROXY_BRIDGE_MIHOMO_BIN=${bin_path}" >> "${GITHUB_ENV}"
+          echo "${bin_dir}" >> "${GITHUB_PATH}"
+
+      - name: Fetch and verify Mihomo binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = Join-Path $env:RUNNER_TEMP "mihomo-bin"
+          go run ./cmd/fetch-mihomo -out-dir $binDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binPath = Join-Path $binDir "proxy-bridge-mihomo.exe"
+          & $binPath -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "PROXY_BRIDGE_MIHOMO_BIN=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -v ./...
+
+      - name: Package and verify release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          goos="$(go env GOOS)"
+          goarch="$(go env GOARCH)"
+          pkg_dir="${RUNNER_TEMP}/release-pkg"
+          go run ./cmd/package-release -goos "${goos}" -goarch "${goarch}" -version "ci" -out-dir "${pkg_dir}" -mihomo-bin "${PROXY_BRIDGE_MIHOMO_BIN}"
+          tar -tzf "${pkg_dir}/proxy-bridge-ci-${goos}-${goarch}.tar.gz"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${pkg_dir}" && sha256sum -c checksums.txt)
+          else
+            (cd "${pkg_dir}" && shasum -a 256 -c checksums.txt)
+          fi
+
+      - name: Package and verify release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $goos = (go env GOOS).Trim()
+          $goarch = (go env GOARCH).Trim()
+          $pkgDir = Join-Path $env:RUNNER_TEMP "release-pkg"
+          go run ./cmd/package-release -goos $goos -goarch $goarch -version "ci" -out-dir $pkgDir -mihomo-bin $env:PROXY_BRIDGE_MIHOMO_BIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zipPath = Join-Path $pkgDir "proxy-bridge-ci-$goos-$goarch.zip"
+          if (-not (Test-Path $zipPath)) { throw "missing archive $zipPath" }
+          $line = (Get-Content (Join-Path $pkgDir "checksums.txt") -TotalCount 1).Trim()
+          $expectedHash = ($line -split '\s+')[0]
+          $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash.ToLowerInvariant()) { throw "checksum mismatch: $actualHash vs $expectedHash" }
