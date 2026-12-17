@@ -272,7 +272,7 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 		}
 	}()
 
-	cfg, rawHash, parsedSub, fromRemote, subWarn, err := s.prepareInputs(bootCtx)
+	in, err := s.prepareInputs(bootCtx)
 	if err != nil {
 		_ = s.eventLogger.LogSystemEvent("restart_error", err.Error())
 		return s.redactor.Error(err)
@@ -289,12 +289,12 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 		stopRuntimeInstance(prev)
 	}
 
-	inst, err := s.startInstance(bootCtx, cfg, parsedSub, fromRemote, subWarn)
+	inst, err := s.startInstance(bootCtx, in)
 	if err != nil {
 		_ = s.eventLogger.LogSystemEvent("restart_error", err.Error())
 		return s.redactor.Error(err)
 	}
-	s.lastConfigHash = rawHash
+	s.lastConfigHash = in.rawHash
 	s.hasConfigHash = true
 	s.hasBadConfigHash = false
 	s.stateMu.Lock()
@@ -677,15 +677,15 @@ func (s *supervisor) recoverAbortedSlotChecks(oldCfg *config.Config, diff slotDi
 }
 
 func (s *supervisor) bootInstance(ctx context.Context) (*runtimeInstance, error) {
-	cfg, rawHash, parsedSub, fromRemote, subWarn, err := s.prepareInputs(ctx)
+	in, err := s.prepareInputs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	inst, err := s.startInstance(ctx, cfg, parsedSub, fromRemote, subWarn)
+	inst, err := s.startInstance(ctx, in)
 	if err != nil {
 		return nil, err
 	}
-	s.lastConfigHash = rawHash
+	s.lastConfigHash = in.rawHash
 	s.hasConfigHash = true
 	s.hasBadConfigHash = false
 	return inst, nil
@@ -695,17 +695,27 @@ func subCachePath(stateDir string) string {
 	return filepath.Join(stateDir, "subscription.yaml")
 }
 
-func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, [32]byte, *sub.Subscription, bool, string, error) {
+// instanceInputs is everything startInstance needs: the validated config, the subscription to take
+// bridges from and where it came from.
+type instanceInputs struct {
+	cfg        *config.Config
+	rawHash    [32]byte
+	parsedSub  *sub.Subscription
+	fromRemote bool   // freshly downloaded (to be cached) rather than loaded from the local cache
+	subWarn    string // set when the cached copy was used because the download failed
+}
+
+func (s *supervisor) prepareInputs(ctx context.Context) (*instanceInputs, error) {
 	rawCfg, readErr := os.ReadFile(s.configPath)
 	if readErr != nil {
-		return nil, [32]byte{}, nil, false, "", s.redactor.Error(fmt.Errorf("read config: %w", readErr))
+		return nil, s.redactor.Error(fmt.Errorf("read config: %w", readErr))
 	}
 	s.redactor.AddFromRawYAML(rawCfg)
 	rawHash := sha256.Sum256(rawCfg)
 
 	cfg, err := config.Parse(rawCfg)
 	if err != nil {
-		return nil, [32]byte{}, nil, false, "", s.redactor.Error(err)
+		return nil, s.redactor.Error(err)
 	}
 	registerConfigSecrets(s.redactor, cfg)
 
@@ -718,19 +728,20 @@ func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, [32]byt
 
 		cachedSub, cacheErr := sub.LoadFile(subCachePath(s.stateDir))
 		if cacheErr != nil {
-			return nil, [32]byte{}, nil, false, "", fetchErr
+			return nil, fetchErr
 		}
 		registerSubscriptionSecrets(s.redactor, cachedSub)
 		warnMsg := fmt.Sprintf("subscription fetch failed (%s); using cached local copy", fetchErr.Error())
 		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
 		_ = s.eventLogger.LogSystemEvent("subscription_cache_fallback", warnMsg)
-		return cfg, rawHash, cachedSub, false, warnMsg, nil
+		return &instanceInputs{cfg: cfg, rawHash: rawHash, parsedSub: cachedSub, subWarn: warnMsg}, nil
 	}
 	registerSubscriptionSecrets(s.redactor, parsedSub)
-	return cfg, rawHash, parsedSub, true, "", nil
+	return &instanceInputs{cfg: cfg, rawHash: rawHash, parsedSub: parsedSub, fromRemote: true}, nil
 }
 
-func (s *supervisor) startInstance(ctx context.Context, cfg *config.Config, parsedSub *sub.Subscription, fromRemote bool, subWarn string) (*runtimeInstance, error) {
+func (s *supervisor) startInstance(ctx context.Context, in *instanceInputs) (*runtimeInstance, error) {
+	cfg, parsedSub, fromRemote, subWarn := in.cfg, in.parsedSub, in.fromRemote, in.subWarn
 
 	bridges, missing := sub.SelectBridges(parsedSub, cfg.Bridges)
 	for _, name := range missing {
