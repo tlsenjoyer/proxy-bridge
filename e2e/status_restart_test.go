@@ -139,7 +139,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	subSecretURL := subSrv.URL + "/sub-secret-path?token=sub-query-secret"
 	cfgYAML := fmt.Sprintf(`
 subscription:
@@ -333,7 +333,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -484,7 +484,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	renderCfg := func(s2Exit, s2Country string) string {
 		return fmt.Sprintf(`
 subscription:
@@ -677,7 +677,7 @@ slots:
     port: %d
     exit_proxy: "socks5://exit-user-leak:exit-pass-leak@127.0.0.1:31001"
     country: "US"
-`, subErrSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", reserveFreeLoopbackPorts(t, 1)[0])
+`, subErrSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", testkit.ReserveLoopbackPorts(t, 1)[0])
 	if err := os.WriteFile(netErrCfg, []byte(netErrBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -753,7 +753,7 @@ slots:
     port: %d
     exit_proxy: "socks5://exit-user-leak:exit-pass-leak@127.0.0.1:31001"
     country: "US"
-`, okSubSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", reserveFreeLoopbackPorts(t, 1)[0])
+`, okSubSrv.URL+"/sub-secret-leak-check?token=sub-query-secret-999", testkit.ReserveLoopbackPorts(t, 1)[0])
 	if err := os.WriteFile(crashCfg, []byte(crashBody), 0o600); err != nil {
 		t.Fatal(err)
 	}

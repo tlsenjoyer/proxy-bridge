@@ -80,7 +80,7 @@ func TestSubscriptionCacheCreatedAndFallbackOnStartup(t *testing.T) {
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	subSecretURL := subSrv.URL + "/cache-sub-secret-path?token=cache-sub-secret-token"
 	cfgYAML := fmt.Sprintf(`
 subscription:
@@ -339,7 +339,7 @@ func TestManualUpdateSubscriptionLiveReloadAndFailurePreservesCacheAndStreams(t 
 		}
 	}()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	subSecretURL := subSrv.URL + "/manual-sub-secret-path?token=manual-sub-query-secret"
 	cfgYAML := fmt.Sprintf(`
 subscription:
@@ -591,7 +591,7 @@ func TestPeriodicSubscriptionRefreshDoesNotInterruptSlots(t *testing.T) {
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	subSecretURL := subSrv.URL + "/timer-sub-secret?token=timer-tok"
 	cfgYAML := fmt.Sprintf(`
 subscription:
@@ -753,7 +753,7 @@ func TestVanishedBridgeWarningAndZeroBridgeReject(t *testing.T) {
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q

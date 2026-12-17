@@ -150,7 +150,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -255,7 +255,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 1)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -499,7 +499,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q

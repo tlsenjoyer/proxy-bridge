@@ -72,27 +72,6 @@ func findMihomoBinary(t *testing.T) string {
 	return ""
 }
 
-func reserveFreeLoopbackPorts(t *testing.T, n int) []int {
-	t.Helper()
-	lns := make([]net.Listener, 0, n)
-	ports := make([]int, 0, n)
-	for i := 0; i < n; i++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			for _, l := range lns {
-				_ = l.Close()
-			}
-			t.Fatalf("reserve port: %v", err)
-		}
-		lns = append(lns, ln)
-		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
-	}
-	for _, l := range lns {
-		_ = l.Close()
-	}
-	return ports
-}
-
 func copyFileExec(t *testing.T, src, dst string) {
 	t.Helper()
 	data, err := os.ReadFile(src)
@@ -302,7 +281,7 @@ rules:
 	defer geo2.Close()
 
 	// 5. Config covering all 3 schemes (socks5, http, https) and all 3 forms
-	slotPorts := reserveFreeLoopbackPorts(t, 9)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 9)
 	type slotSpec struct {
 		name          string
 		port          int
@@ -645,7 +624,7 @@ func main() {
 	}))
 	defer subSrv.Close()
 
-	ports := reserveFreeLoopbackPorts(t, 1)
+	ports := testkit.ReserveLoopbackPorts(t, 1)
 	workDir := t.TempDir()
 	cfgPath := filepath.Join(workDir, "config.yaml")
 	cfgYAML := fmt.Sprintf(`
@@ -774,7 +753,7 @@ proxies:
 	}))
 	defer subSrv.Close()
 
-	slotPorts := reserveFreeLoopbackPorts(t, 2)
+	slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 	cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -939,7 +918,7 @@ proxies:
 		}))
 		defer subSrv.Close()
 
-		slotPorts := reserveFreeLoopbackPorts(t, 2)
+		slotPorts := testkit.ReserveLoopbackPorts(t, 2)
 		cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -1069,7 +1048,7 @@ proxies:
 			geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
 			defer geo2.Close()
 
-			slotPorts := reserveFreeLoopbackPorts(t, 1)
+			slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 			cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -1160,7 +1139,7 @@ proxies:
 		geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
 		defer geo2.Close()
 
-		slotPorts := reserveFreeLoopbackPorts(t, 1)
+		slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 		cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -1246,7 +1225,7 @@ proxies:
 		geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
 		defer geo2.Close()
 
-		slotPorts := reserveFreeLoopbackPorts(t, 1)
+		slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 		cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
@@ -1332,7 +1311,7 @@ proxies:
 				geo2 := testkit.StartGeoServer(testkit.GeoRule{IP: "203.0.113.1", Country: "US"})
 				defer geo2.Close()
 
-				slotPorts := reserveFreeLoopbackPorts(t, 1)
+				slotPorts := testkit.ReserveLoopbackPorts(t, 1)
 				cfgYAML := fmt.Sprintf(`
 subscription:
   url: %q
