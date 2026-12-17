@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v1.0.0); defaults to ref name'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Release Archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Verify Mihomo license checksum
+        run: |
+          set -euo pipefail
+          echo "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  LICENSE-MIHOMO" | sha256sum -c -
+
+      - name: Determine release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ github.event.inputs.version }}"
+          if [ -z "${ver}" ]; then
+            ver="${GITHUB_REF_NAME}"
+          fi
+          echo "RELEASE_VERSION=${ver}" >> "${GITHUB_ENV}"
+
+      - name: Build and package all release targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+          for target in \
+            linux/amd64 \
+            linux/arm64 \
+            windows/amd64 \
+            windows/arm64 \
+            darwin/amd64 \
+            darwin/arm64
+          do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            echo "Packaging ${goos}/${goarch} (${RELEASE_VERSION})..."
+            go run ./cmd/package-release \
+              -goos "${goos}" \
+              -goarch "${goarch}" \
+              -version "${RELEASE_VERSION}" \
+              -out-dir dist
+          done
+          (cd dist && sha256sum -c checksums.txt)
+          ls -la dist
+
+      - name: Upload release assets
+        if: startsWith(env.RELEASE_VERSION, 'v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_VERSION }}
+          generate_release_notes: true
+          files: dist/*

@@ -70,3 +70,36 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: go test -race -v ./...
+
+      - name: Package and verify release archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          goos="$(go env GOOS)"
+          goarch="$(go env GOARCH)"
+          pkg_dir="${RUNNER_TEMP}/release-pkg"
+          go run ./cmd/package-release -goos "${goos}" -goarch "${goarch}" -version "ci" -out-dir "${pkg_dir}" -mihomo-bin "${PROXY_BRIDGE_MIHOMO_BIN}"
+          tar -tzf "${pkg_dir}/proxy-bridge-ci-${goos}-${goarch}.tar.gz"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${pkg_dir}" && sha256sum -c checksums.txt)
+          else
+            (cd "${pkg_dir}" && shasum -a 256 -c checksums.txt)
+          fi
+
+      - name: Package and verify release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $goos = (go env GOOS).Trim()
+          $goarch = (go env GOARCH).Trim()
+          $pkgDir = Join-Path $env:RUNNER_TEMP "release-pkg"
+          go run ./cmd/package-release -goos $goos -goarch $goarch -version "ci" -out-dir $pkgDir -mihomo-bin $env:PROXY_BRIDGE_MIHOMO_BIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zipPath = Join-Path $pkgDir "proxy-bridge-ci-$goos-$goarch.zip"
+          if (-not (Test-Path $zipPath)) { throw "missing archive $zipPath" }
+          $line = (Get-Content (Join-Path $pkgDir "checksums.txt") -TotalCount 1).Trim()
+          $expectedHash = ($line -split '\s+')[0]
+          $actualHash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash.ToLowerInvariant()) { throw "checksum mismatch: $actualHash vs $expectedHash" }
