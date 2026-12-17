@@ -1,0 +1,292 @@
+package config_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tlsenjoyer/proxy-bridge/internal/config"
+)
+
+func TestParseEgressAllSchemesAndForms(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		scheme   string
+		host     string
+		port     int
+		username string
+		password string
+		redacted string
+	}{
+		{
+			name:     "socks5 user:pass@host:port",
+			raw:      "socks5://alice:s3cr3t@10.0.0.1:1080",
+			scheme:   "socks5",
+			host:     "10.0.0.1",
+			port:     1080,
+			username: "alice",
+			password: "s3cr3t",
+			redacted: "socks5://10.0.0.1:1080",
+		},
+		{
+			name:     "socks5 host:port:user:pass",
+			raw:      "socks5://10.0.0.2:1081:bob:p@ss:word",
+			scheme:   "socks5",
+			host:     "10.0.0.2",
+			port:     1081,
+			username: "bob",
+			password: "p@ss:word",
+			redacted: "socks5://10.0.0.2:1081",
+		},
+		{
+			name:     "socks5 host:port",
+			raw:      "socks5://proxy.example.com:1082",
+			scheme:   "socks5",
+			host:     "proxy.example.com",
+			port:     1082,
+			redacted: "socks5://proxy.example.com:1082",
+		},
+		{
+			name:     "http user:pass@host:port",
+			raw:      "http://u1:p1@127.0.0.1:3128",
+			scheme:   "http",
+			host:     "127.0.0.1",
+			port:     3128,
+			username: "u1",
+			password: "p1",
+			redacted: "http://127.0.0.1:3128",
+		},
+		{
+			name:     "http host:port:user:pass",
+			raw:      "http://127.0.0.1:3129:u2:p2",
+			scheme:   "http",
+			host:     "127.0.0.1",
+			port:     3129,
+			username: "u2",
+			password: "p2",
+			redacted: "http://127.0.0.1:3129",
+		},
+		{
+			name:     "http host:port",
+			raw:      "http://127.0.0.1:3130",
+			scheme:   "http",
+			host:     "127.0.0.1",
+			port:     3130,
+			redacted: "http://127.0.0.1:3130",
+		},
+		{
+			name:     "https user:pass@host:port",
+			raw:      "https://u3:p3@edge.example.net:8443",
+			scheme:   "https",
+			host:     "edge.example.net",
+			port:     8443,
+			username: "u3",
+			password: "p3",
+			redacted: "https://edge.example.net:8443",
+		},
+		{
+			name:     "https host:port:user:pass",
+			raw:      "https://edge.example.net:8444:u4:p4",
+			scheme:   "https",
+			host:     "edge.example.net",
+			port:     8444,
+			username: "u4",
+			password: "p4",
+			redacted: "https://edge.example.net:8444",
+		},
+		{
+			name:     "https host:port",
+			raw:      "https://edge.example.net:8445",
+			scheme:   "https",
+			host:     "edge.example.net",
+			port:     8445,
+			redacted: "https://edge.example.net:8445",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := config.ParseEgress(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseEgress(%q) error: %v", tc.raw, err)
+			}
+			if got.Scheme != tc.scheme || got.Host != tc.host || got.Port != tc.port ||
+				got.Username != tc.username || got.Password != tc.password {
+				t.Fatalf("parsed mismatch: got %+v", got)
+			}
+			if got.Redacted() != tc.redacted {
+				t.Fatalf("Redacted() = %q, want %q", got.Redacted(), tc.redacted)
+			}
+		})
+	}
+}
+
+func TestParseEgressRejectsInvalidAndDoesNotLeakSecrets(t *testing.T) {
+	badInputs := []struct {
+		name   string
+		raw    string
+		secret string
+	}{
+		{"missing scheme host:port", "10.0.0.1:1080", ""},
+		{"missing scheme with creds", "secretuser:secretpass@10.0.0.1:1080", "secretpass"},
+		{"missing scheme host:port:user:pass", "10.0.0.1:1080:secretuser:secretpass", "secretpass"},
+		{"unsupported scheme", "ftp://secretuser:secretpass@10.0.0.1:21", "secretpass"},
+		{"invalid port", "socks5://secretuser:secretpass@10.0.0.1:99999", "secretpass"},
+		{"missing port", "socks5://secretuser:secretpass@10.0.0.1", "secretpass"},
+		{"incomplete user:pass form", "socks5://10.0.0.1:1080:secretuser", "secretuser"},
+	}
+
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.ParseEgress(tc.raw)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Fatalf("error leaked secret %q: %v", tc.secret, err)
+			}
+		})
+	}
+}
+
+func TestLoadAndValidateConfig(t *testing.T) {
+	validYAML := `
+subscription:
+  url: "https://sub.example.com/secret-token-123"
+bridges:
+  - "bridge-a"
+  - "bridge-b"
+slots:
+  - name: "slot-1"
+    port: 20001
+    egress: "socks5://u1:p1@127.0.0.1:30001"
+    country: "us"
+  - name: "slot-2"
+    port: 20002
+    egress: "http://127.0.0.1:30002:u2:p2"
+    country: "DE"
+`
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(validYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.LoadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFile valid failed: %v", err)
+	}
+	if len(cfg.Slots) != 2 {
+		t.Fatalf("slots len = %d, want 2", len(cfg.Slots))
+	}
+	if cfg.Slots[0].Country != "US" {
+		t.Fatalf("country normalization failed: got %q", cfg.Slots[0].Country)
+	}
+	if cfg.Subscription.RefreshInterval <= 0 || cfg.BridgeCheck.Interval <= 0 || cfg.CountryCheck.Interval <= 0 {
+		t.Fatalf("expected positive default intervals, got sub=%v bridge=%v country=%v",
+			cfg.Subscription.RefreshInterval, cfg.BridgeCheck.Interval, cfg.CountryCheck.Interval)
+	}
+
+	invalidCases := []struct {
+		name      string
+		yaml      string
+		noLeakStr string
+	}{
+		{
+			name: "duplicate slot port",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+  - name: "s2"
+    port: 20001
+    egress: "socks5://127.0.0.1:30002"
+    country: "DE"
+`,
+		},
+		{
+			name: "duplicate slot name",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+  - name: "s1"
+    port: 20002
+    egress: "socks5://127.0.0.1:30002"
+    country: "DE"
+`,
+		},
+		{
+			name: "missing subscription url",
+			yaml: `
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "missing country",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+`,
+		},
+		{
+			name: "schemeless egress does not leak password",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/supersecret-sub"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "myuser:mypassword99@127.0.0.1:30001"
+    country: "US"
+`,
+			noLeakStr: "mypassword99",
+		},
+		{
+			name: "bad subscription scheme does not leak url",
+			yaml: `
+subscription:
+  url: "ftp://sub.example.com/supersecret-sub"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+			noLeakStr: "supersecret-sub",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "bad.yaml")
+			if err := os.WriteFile(p, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := config.LoadFile(p)
+			if err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+			if tc.noLeakStr != "" && strings.Contains(err.Error(), tc.noLeakStr) {
+				t.Fatalf("validation error leaked secret %q: %v", tc.noLeakStr, err)
+			}
+		})
+	}
+}

@@ -1,0 +1,104 @@
+package sub_test
+
+import (
+	"context"
+	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/tlsenjoyer/proxy-bridge/internal/sub"
+)
+
+func TestFetchAndSelectBridges(t *testing.T) {
+	yamlBody := `
+port: 7890
+proxies:
+  - name: "b2"
+    type: socks5
+    server: 127.0.0.1
+    port: 10002
+    udp: true
+  - name: "unused"
+    type: socks5
+    server: 127.0.0.1
+    port: 10003
+  - name: "b1"
+    type: socks5
+    server: 127.0.0.1
+    port: 10001
+    udp: true
+proxy-groups:
+  - name: auto
+    type: select
+    proxies: ["unused"]
+rules:
+  - MATCH,unused
+`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(yamlBody))
+	}))
+	defer srv.Close()
+
+	parsed, err := sub.Fetch(context.Background(), srv.Client(), srv.URL+"/secret-sub-token")
+	if err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+
+	selected, missing := sub.SelectBridges(parsed, []string{"b1", "missing-bridge", "b2"})
+	if len(missing) != 1 || missing[0] != "missing-bridge" {
+		t.Fatalf("missing = %v, want [missing-bridge]", missing)
+	}
+	if len(selected) != 2 {
+		t.Fatalf("selected len = %d, want 2", len(selected))
+	}
+	if selected[0]["name"] != "b1" || selected[1]["name"] != "b2" {
+		t.Fatalf("bridge order not preserved: got %v, %v", selected[0]["name"], selected[1]["name"])
+	}
+}
+
+func TestFetchRejectsNonYAMLBase64MissingProxiesAndRedactsURL(t *testing.T) {
+	b64 := base64.StdEncoding.EncodeToString([]byte("ss://YWVzLTEyOC1nY206cGFzcw@1.2.3.4:8388#node1"))
+
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"base64 subscription", http.StatusOK, b64},
+		{"html page", http.StatusOK, "<html><body>not yaml</body></html>"},
+		{"yaml without proxies", http.StatusOK, "port: 7890\nrules:\n  - MATCH,DIRECT\n"},
+		{"yaml proxies not a list", http.StatusOK, "proxies: invalid\n"},
+		{"http 500", http.StatusInternalServerError, "error"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			secretPath := "/super-secret-sub-token-xyz"
+			_, err := sub.Fetch(context.Background(), srv.Client(), srv.URL+secretPath)
+			if err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if strings.Contains(err.Error(), "super-secret-sub-token-xyz") {
+				t.Fatalf("error leaked subscription URL: %v", err)
+			}
+		})
+	}
+
+	// Also verify network error does not leak subscription URL.
+	secretURL := "http://127.0.0.1:1/super-secret-sub-token-unreachable"
+	_, err := sub.Fetch(context.Background(), http.DefaultClient, secretURL)
+	if err == nil {
+		t.Fatal("expected network error")
+	}
+	if strings.Contains(err.Error(), "super-secret-sub-token-unreachable") {
+		t.Fatalf("network error leaked subscription URL: %v", err)
+	}
+}
