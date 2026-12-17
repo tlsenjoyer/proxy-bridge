@@ -35,6 +35,7 @@ func buildStatus(
 	ctx context.Context,
 	cfg *config.Config,
 	missingBridges []string,
+	subWarning string,
 	proc *mihomo.Process,
 	gateCtrl *GateController,
 	redactor *redact.Redactor,
@@ -99,6 +100,9 @@ func buildStatus(
 	}
 
 	var warnings []string
+	if subWarning != "" {
+		warnings = append(warnings, redactor.String(subWarning))
+	}
 	for _, m := range missingBridges {
 		warnings = append(warnings, redactor.String(fmt.Sprintf("configured bridge %q not found in subscription", m)))
 	}

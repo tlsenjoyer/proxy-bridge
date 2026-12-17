@@ -472,6 +472,45 @@ slots:
     country: "US"
 `,
 		},
+		{
+			name: "subscription refresh_interval explicitly zero",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+  refresh_interval: "0s"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "subscription refresh_interval negative",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+  refresh_interval: "-1m"
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
+		{
+			name: "subscription unknown field rejected",
+			yaml: `
+subscription:
+  url: "https://sub.example.com/tok"
+  unknown_key: true
+slots:
+  - name: "s1"
+    port: 20001
+    egress: "socks5://127.0.0.1:30001"
+    country: "US"
+`,
+		},
 	}
 
 	for _, tc := range invalidCases {

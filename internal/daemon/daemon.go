@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,7 +38,9 @@ func DefaultStateDir() (string, error) {
 
 type runtimeInstance struct {
 	cfg            *config.Config
+	probeCfg       mihomo.ProbeConfig
 	missingBridges []string
+	subWarning     string
 	proc           *mihomo.Process
 	gateCtrl       *GateController
 	cancelGates    context.CancelFunc
@@ -46,16 +49,18 @@ type runtimeInstance struct {
 }
 
 type supervisor struct {
-	rootCtx     context.Context
-	configPath  string
-	stateDir    string
-	mihomoBin   string
-	logOut      io.Writer
-	eventLogger *EventLogger
-	redactor    *redact.Redactor
-	crashCh     chan error
+	rootCtx         context.Context
+	configPath      string
+	stateDir        string
+	mihomoBin       string
+	logOut          io.Writer
+	eventLogger     *EventLogger
+	redactor        *redact.Redactor
+	crashCh         chan error
+	resetSubTimerCh chan time.Duration
 
-	mu      sync.Mutex
+	opMu    sync.Mutex
+	stateMu sync.RWMutex
 	current *runtimeInstance
 }
 
@@ -101,14 +106,15 @@ func runSupervised(ctx context.Context, opts RunOptions, logOut io.Writer, redac
 	}
 
 	sup := &supervisor{
-		rootCtx:     ctx,
-		configPath:  opts.ConfigPath,
-		stateDir:    stateDir,
-		mihomoBin:   mihomoBin,
-		logOut:      logOut,
-		eventLogger: eventLogger,
-		redactor:    redactor,
-		crashCh:     make(chan error, 1),
+		rootCtx:         ctx,
+		configPath:      opts.ConfigPath,
+		stateDir:        stateDir,
+		mihomoBin:       mihomoBin,
+		logOut:          logOut,
+		eventLogger:     eventLogger,
+		redactor:        redactor,
+		crashCh:         make(chan error, 1),
+		resetSubTimerCh: make(chan time.Duration, 1),
 	}
 
 	if err := sup.startInitial(ctx); err != nil {
@@ -117,13 +123,22 @@ func runSupervised(ctx context.Context, opts RunOptions, logOut io.Writer, redac
 	}
 	defer sup.stopCurrent()
 
+	subCtx, cancelSub := context.WithCancel(ctx)
+	var subWG sync.WaitGroup
+	subWG.Add(1)
+	go sup.runSubscriptionLoop(subCtx, sup.currentRefreshInterval(), &subWG)
+	defer func() {
+		cancelSub()
+		subWG.Wait()
+	}()
+
 	ctrlToken, err := generateBearerToken()
 	if err != nil {
 		return err
 	}
 	redactor.AddSecret(ctrlToken)
 
-	ctrlAddr, ctrlSrv, err := startControlServer(ctrlToken, sup.handleStatus, sup.handleRestart)
+	ctrlAddr, ctrlSrv, err := startControlServer(ctrlToken, sup.handleStatus, sup.handleRestart, sup.handleUpdateSubscription)
 	if err != nil {
 		return err
 	}
@@ -155,40 +170,59 @@ func runSupervised(ctx context.Context, opts RunOptions, logOut io.Writer, redac
 }
 
 func (s *supervisor) startInitial(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	inst, err := s.bootInstance(ctx)
 	if err != nil {
 		return err
 	}
+	s.stateMu.Lock()
 	s.current = inst
+	s.stateMu.Unlock()
 	return nil
 }
 
 func (s *supervisor) stopCurrent() {
-	s.mu.Lock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.stateMu.Lock()
 	inst := s.current
 	s.current = nil
-	s.mu.Unlock()
+	s.stateMu.Unlock()
 	if inst != nil {
 		stopRuntimeInstance(inst)
 	}
 }
 
+func (s *supervisor) currentRefreshInterval() time.Duration {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if s.current != nil && s.current.cfg != nil && s.current.cfg.Subscription.RefreshInterval > 0 {
+		return s.current.cfg.Subscription.RefreshInterval
+	}
+	return config.DefaultSubRefreshInterval
+}
+
 func (s *supervisor) handleStatus(ctx context.Context) (*StatusSnapshot, error) {
-	s.mu.Lock()
+	s.stateMu.RLock()
 	inst := s.current
-	s.mu.Unlock()
+	var missing []string
+	var subWarn string
+	if inst != nil {
+		missing = slices.Clone(inst.missingBridges)
+		subWarn = inst.subWarning
+	}
+	s.stateMu.RUnlock()
 
 	if inst == nil {
 		return nil, errors.New("service is restarting or shutting down")
 	}
-	return buildStatus(ctx, inst.cfg, inst.missingBridges, inst.proc, inst.gateCtrl, s.redactor)
+	return buildStatus(ctx, inst.cfg, missing, subWarn, inst.proc, inst.gateCtrl, s.redactor)
 }
 
 func (s *supervisor) handleRestart(reqCtx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 
 	if s.rootCtx.Err() != nil {
 		return errors.New("service is shutting down")
@@ -204,7 +238,7 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 		}
 	}()
 
-	cfg, parsedSub, err := s.prepareInputs(bootCtx)
+	cfg, parsedSub, fromRemote, subWarn, err := s.prepareInputs(bootCtx)
 	if err != nil {
 		_ = s.eventLogger.LogSystemEvent("restart_error", err.Error())
 		return s.redactor.Error(err)
@@ -213,17 +247,31 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 	_ = s.eventLogger.LogSystemEvent("service_restarting", "restart requested via control API")
 
 	// Stop existing child after inputs validate so slot ports are released before spawning the new proxy-bridge-mihomo.
-	if s.current != nil {
-		stopRuntimeInstance(s.current)
-		s.current = nil
+	s.stateMu.Lock()
+	prev := s.current
+	s.current = nil
+	s.stateMu.Unlock()
+	if prev != nil {
+		stopRuntimeInstance(prev)
 	}
 
-	inst, err := s.startInstance(bootCtx, cfg, parsedSub)
+	inst, err := s.startInstance(bootCtx, cfg, parsedSub, fromRemote, subWarn)
 	if err != nil {
 		_ = s.eventLogger.LogSystemEvent("restart_error", err.Error())
 		return s.redactor.Error(err)
 	}
+	s.stateMu.Lock()
 	s.current = inst
+	s.stateMu.Unlock()
+
+	select {
+	case <-s.resetSubTimerCh:
+	default:
+	}
+	select {
+	case s.resetSubTimerCh <- inst.cfg.Subscription.RefreshInterval:
+	default:
+	}
 
 	// Wait briefly for initial country checks to settle so slots are ready when restart returns.
 	waitCtx, cancelWait := context.WithTimeout(reqCtx, 10*time.Second)
@@ -234,34 +282,181 @@ func (s *supervisor) handleRestart(reqCtx context.Context) error {
 	return nil
 }
 
+func (s *supervisor) handleUpdateSubscription(ctx context.Context) (*SubscriptionUpdateResult, error) {
+	return s.refreshSubscription(ctx, "manual")
+}
+
+func (s *supervisor) runSubscriptionLoop(ctx context.Context, interval time.Duration, wg *sync.WaitGroup) {
+	defer wg.Done()
+	if interval <= 0 {
+		interval = config.DefaultSubRefreshInterval
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case newInterval := <-s.resetSubTimerCh:
+			if newInterval > 0 {
+				interval = newInterval
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(interval)
+		case <-timer.C:
+			_, _ = s.refreshSubscription(ctx, "timer")
+			timer.Reset(interval)
+		}
+	}
+}
+
+func (s *supervisor) refreshSubscription(reqCtx context.Context, source string) (*SubscriptionUpdateResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if s.rootCtx.Err() != nil {
+		return nil, errors.New("service is shutting down")
+	}
+
+	s.stateMu.RLock()
+	inst := s.current
+	s.stateMu.RUnlock()
+	if inst == nil {
+		return nil, errors.New("service is restarting or shutting down")
+	}
+
+	fetchCtx, cancelFetch := context.WithTimeout(s.rootCtx, 30*time.Second)
+	defer cancelFetch()
+	go func() {
+		select {
+		case <-reqCtx.Done():
+			cancelFetch()
+		case <-fetchCtx.Done():
+		}
+	}()
+
+	subClient := &http.Client{Timeout: 30 * time.Second}
+	parsedSub, err := sub.Fetch(fetchCtx, subClient, inst.cfg.Subscription.URL)
+	if err != nil {
+		cleanErr := s.redactor.Error(err)
+		warnMsg := fmt.Sprintf("subscription refresh failed (%s); keeping cached copy", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("subscription_refresh_error", warnMsg)
+		s.setSubWarning(inst, warnMsg)
+		return nil, errors.New(warnMsg)
+	}
+	registerSubscriptionSecrets(s.redactor, parsedSub)
+
+	bridges, missing := sub.SelectBridges(parsedSub, inst.cfg.Bridges)
+	mihomoYAML, err := mihomo.BuildConfig(inst.cfg, bridges, inst.proc.ControllerAddr(), inst.proc.Secret(), inst.probeCfg)
+	if err != nil {
+		cleanErr := s.redactor.Error(err)
+		warnMsg := fmt.Sprintf("subscription reload build failed (%s); keeping cached copy", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("subscription_reload_error", warnMsg)
+		s.setSubWarning(inst, warnMsg)
+		return nil, errors.New(warnMsg)
+	}
+
+	if err := inst.proc.ReloadConfig(fetchCtx, mihomoYAML); err != nil {
+		cleanErr := s.redactor.Error(err)
+		warnMsg := fmt.Sprintf("subscription reload failed (%s); keeping cached copy", cleanErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("subscription_reload_error", warnMsg)
+		s.setSubWarning(inst, warnMsg)
+		return nil, errors.New(warnMsg)
+	}
+
+	if err := sub.SaveFile(subCachePath(s.stateDir), parsedSub); err != nil {
+		fmt.Fprintf(s.logOut, "warning: save subscription cache failed: %v\n", err)
+		_ = s.eventLogger.LogSystemEvent("subscription_cache_error", err.Error())
+	}
+
+	warnings := make([]string, 0, len(missing))
+	for _, name := range missing {
+		msg := fmt.Sprintf("configured bridge %q not found in subscription", name)
+		fmt.Fprintf(s.logOut, "warning: %s\n", msg)
+		_ = s.eventLogger.LogSystemEvent("bridge_missing", msg)
+		warnings = append(warnings, s.redactor.String(msg))
+	}
+
+	s.stateMu.Lock()
+	if s.current == inst {
+		inst.missingBridges = slices.Clone(missing)
+		inst.subWarning = ""
+	}
+	s.stateMu.Unlock()
+
+	msg := fmt.Sprintf("subscription updated (%s): %d active bridge(s), %d missing bridge(s)", source, len(bridges), len(missing))
+	fmt.Fprintln(s.logOut, msg)
+	_ = s.eventLogger.LogSystemEvent("subscription_updated", msg)
+
+	return &SubscriptionUpdateResult{
+		Status:         "updated",
+		Bridges:        len(bridges),
+		MissingBridges: slices.Clone(missing),
+		Warnings:       warnings,
+	}, nil
+}
+
+func (s *supervisor) setSubWarning(inst *runtimeInstance, warnMsg string) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.current == inst {
+		inst.subWarning = warnMsg
+	}
+}
+
 func (s *supervisor) bootInstance(ctx context.Context) (*runtimeInstance, error) {
-	cfg, parsedSub, err := s.prepareInputs(ctx)
+	cfg, parsedSub, fromRemote, subWarn, err := s.prepareInputs(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.startInstance(ctx, cfg, parsedSub)
+	return s.startInstance(ctx, cfg, parsedSub, fromRemote, subWarn)
 }
 
-func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, *sub.Subscription, error) {
+func subCachePath(stateDir string) string {
+	return filepath.Join(stateDir, "subscription.yaml")
+}
+
+func (s *supervisor) prepareInputs(ctx context.Context) (*config.Config, *sub.Subscription, bool, string, error) {
 	if rawCfg, readErr := os.ReadFile(s.configPath); readErr == nil {
 		s.redactor.AddFromRawYAML(rawCfg)
 	}
 	cfg, err := config.LoadFile(s.configPath)
 	if err != nil {
-		return nil, nil, s.redactor.Error(err)
+		return nil, nil, false, "", s.redactor.Error(err)
 	}
 	registerConfigSecrets(s.redactor, cfg)
 
 	subClient := &http.Client{Timeout: 30 * time.Second}
 	parsedSub, err := sub.Fetch(ctx, subClient, cfg.Subscription.URL)
 	if err != nil {
-		return nil, nil, s.redactor.Error(err)
+		fetchErr := s.redactor.Error(err)
+		fmt.Fprintf(s.logOut, "warning: subscription fetch failed: %v\n", fetchErr)
+		_ = s.eventLogger.LogSystemEvent("subscription_fetch_error", fetchErr.Error())
+
+		cachedSub, cacheErr := sub.LoadFile(subCachePath(s.stateDir))
+		if cacheErr != nil {
+			return nil, nil, false, "", fetchErr
+		}
+		registerSubscriptionSecrets(s.redactor, cachedSub)
+		warnMsg := fmt.Sprintf("subscription fetch failed (%s); using cached local copy", fetchErr.Error())
+		fmt.Fprintf(s.logOut, "warning: %s\n", warnMsg)
+		_ = s.eventLogger.LogSystemEvent("subscription_cache_fallback", warnMsg)
+		return cfg, cachedSub, false, warnMsg, nil
 	}
 	registerSubscriptionSecrets(s.redactor, parsedSub)
-	return cfg, parsedSub, nil
+	return cfg, parsedSub, true, "", nil
 }
 
-func (s *supervisor) startInstance(ctx context.Context, cfg *config.Config, parsedSub *sub.Subscription) (*runtimeInstance, error) {
+func (s *supervisor) startInstance(ctx context.Context, cfg *config.Config, parsedSub *sub.Subscription, fromRemote bool, subWarn string) (*runtimeInstance, error) {
 
 	bridges, missing := sub.SelectBridges(parsedSub, cfg.Bridges)
 	for _, name := range missing {
@@ -307,13 +502,22 @@ func (s *supervisor) startInstance(ctx context.Context, cfg *config.Config, pars
 		return nil, s.redactor.Error(err)
 	}
 
+	if fromRemote {
+		if err := sub.SaveFile(subCachePath(s.stateDir), parsedSub); err != nil {
+			fmt.Fprintf(s.logOut, "warning: save subscription cache failed: %v\n", err)
+			_ = s.eventLogger.LogSystemEvent("subscription_cache_error", err.Error())
+		}
+	}
+
 	gateCtx, cancelGates := context.WithCancel(s.rootCtx)
 	gateCtrl := NewGateController(proc, probeCfg, cfg, s.eventLogger, s.logOut, s.redactor)
 	gateCtrl.Start(gateCtx)
 
 	inst := &runtimeInstance{
 		cfg:            cfg,
-		missingBridges: missing,
+		probeCfg:       probeCfg,
+		missingBridges: slices.Clone(missing),
+		subWarning:     subWarn,
 		proc:           proc,
 		gateCtrl:       gateCtrl,
 		cancelGates:    cancelGates,

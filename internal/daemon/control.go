@@ -29,6 +29,14 @@ type ControlInfo struct {
 	PID   int    `json:"pid"`
 }
 
+// SubscriptionUpdateResult summarizes the outcome of a manual or periodic subscription refresh.
+type SubscriptionUpdateResult struct {
+	Status         string   `json:"status"`
+	Bridges        int      `json:"bridges"`
+	MissingBridges []string `json:"missing_bridges,omitempty"`
+	Warnings       []string `json:"warnings,omitempty"`
+}
+
 func controlFilePath(stateDir string) string {
 	return filepath.Join(stateDir, controlFileName)
 }
@@ -139,6 +147,37 @@ func Restart(ctx context.Context, stateDir string) error {
 	return nil
 }
 
+// UpdateSubscription asks the running daemon to fetch and hot-reload the subscription immediately.
+func UpdateSubscription(ctx context.Context, stateDir string) (*SubscriptionUpdateResult, error) {
+	info, err := readControlFile(stateDir)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+info.Addr+"/subscription/update", nil)
+	if err != nil {
+		return nil, fmt.Errorf("build subscription update request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+info.Token)
+
+	client := &http.Client{Timeout: 45 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("connect to running proxy-bridge service: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, readControlError(resp)
+	}
+
+	var res SubscriptionUpdateResult
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, fmt.Errorf("decode subscription update response: %w", err)
+	}
+	return &res, nil
+}
+
 func readControlError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	var errPayload struct {
@@ -154,7 +193,12 @@ func readControlError(resp *http.Response) error {
 	return fmt.Errorf("control API returned HTTP %d: %s", resp.StatusCode, msg)
 }
 
-func startControlServer(token string, statusFn func(context.Context) (*StatusSnapshot, error), restartFn func(context.Context) error) (addr string, srv *http.Server, err error) {
+func startControlServer(
+	token string,
+	statusFn func(context.Context) (*StatusSnapshot, error),
+	restartFn func(context.Context) error,
+	updateSubFn func(context.Context) (*SubscriptionUpdateResult, error),
+) (addr string, srv *http.Server, err error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", nil, fmt.Errorf("bind control server: %w", err)
@@ -193,6 +237,25 @@ func startControlServer(token string, statusFn func(context.Context) (*StatusSna
 		}
 		writeControlJSON(w, http.StatusOK, map[string]string{"status": "restarted"})
 	})
+
+	subUpdateHandler := func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeControlJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		if !authorizedBearer(r, token) {
+			writeControlJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		res, err := updateSubFn(r.Context())
+		if err != nil {
+			writeControlJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		writeControlJSON(w, http.StatusOK, res)
+	}
+	mux.HandleFunc("/subscription/update", subUpdateHandler)
+	mux.HandleFunc("/update-subscription", subUpdateHandler)
 
 	srv = &http.Server{
 		Handler:           mux,

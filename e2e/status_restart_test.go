@@ -691,7 +691,7 @@ slots:
 		}
 	}
 
-	// 3. status & restart errors when daemon is not running (even with --config containing secrets).
+	// 3. status, restart, & update-subscription errors when daemon is not running (even with --config containing secrets).
 	if out, err := exec.Command(bin, "status", "--config", netErrCfg, "--state-dir", netState).CombinedOutput(); err == nil {
 		t.Fatalf("expected status to fail when daemon is not running")
 	} else {
@@ -701,6 +701,11 @@ slots:
 		t.Fatalf("expected restart to fail when daemon is not running")
 	} else {
 		assertNoLeaks("restart_not_running", out)
+	}
+	if out, err := exec.Command(bin, "update-subscription", "--config", netErrCfg, "--state-dir", netState).CombinedOutput(); err == nil {
+		t.Fatalf("expected update-subscription to fail when daemon is not running")
+	} else {
+		assertNoLeaks("update_subscription_not_running", out)
 	}
 
 	// 4. Mihomo child crash echoing credentials/secrets must be scrubbed from both stderr and proxy-bridge.log.

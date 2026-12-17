@@ -38,6 +38,8 @@ func main() {
 		err = runStatus(os.Args[2:], stdout, stderr, redactor)
 	case "restart":
 		err = runRestart(os.Args[2:], stdout, stderr, redactor)
+	case "update-subscription":
+		err = runUpdateSubscription(os.Args[2:], stdout, stderr, redactor)
 	case "install":
 		err = runInstall(os.Args[2:], stdout, stderr, redactor)
 	case "uninstall":
@@ -63,6 +65,7 @@ func printUsage() {
 	fmt.Fprintln(os.Stderr, "  proxy-bridge run --config <path> [--state-dir <dir>] [--mihomo-bin <path>]")
 	fmt.Fprintln(os.Stderr, "  proxy-bridge status [--config <path>] [--state-dir <dir>] [--json]")
 	fmt.Fprintln(os.Stderr, "  proxy-bridge restart [--config <path>] [--state-dir <dir>]")
+	fmt.Fprintln(os.Stderr, "  proxy-bridge update-subscription [--config <path>] [--state-dir <dir>]")
 	fmt.Fprintln(os.Stderr, "  proxy-bridge install --config <path> [--state-dir <dir>]")
 	fmt.Fprintln(os.Stderr, "  proxy-bridge uninstall [--state-dir <dir>]")
 }
@@ -172,6 +175,30 @@ func runRestart(args []string, stdout, stderr io.Writer, redactor *redact.Redact
 		return err
 	}
 	fmt.Fprintln(stdout, "service restarted")
+	return nil
+}
+
+func runUpdateSubscription(args []string, stdout, stderr io.Writer, redactor *redact.Redactor) error {
+	fs := flag.NewFlagSet("update-subscription", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	cfgPath := fs.String("config", "", "path to config.yaml (optional)")
+	stateDir := fs.String("state-dir", "", "local state directory (optional)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	seedRedactorFromConfigPath(redactor, *cfgPath)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	res, err := daemon.UpdateSubscription(ctx, *stateDir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "subscription updated: %d active bridge(s)\n", res.Bridges)
+	for _, w := range res.Warnings {
+		fmt.Fprintf(stdout, "warning: %s\n", w)
+	}
 	return nil
 }
 
