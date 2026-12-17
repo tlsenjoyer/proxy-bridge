@@ -375,7 +375,7 @@ slots:
 		}
 		s2 := st.Slots[1]
 		return s2.State == "blocked" && !s2.GateOpen &&
-			strings.Contains(s2.BlockReason, "exit_proxy") &&
+			strings.Contains(s2.BlockReason, "exit proxy") &&
 			strings.Contains(s2.BlockReason, "bridge-1")
 	}, fmt.Sprintf("expected slot-2 to report exit failure over healthy bridge-1; last status:\n%s", rawJSON))
 
