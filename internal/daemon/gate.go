@@ -11,6 +11,7 @@ import (
 	"github.com/tlsenjoyer/proxy-bridge/internal/config"
 	"github.com/tlsenjoyer/proxy-bridge/internal/geo"
 	"github.com/tlsenjoyer/proxy-bridge/internal/mihomo"
+	"github.com/tlsenjoyer/proxy-bridge/internal/redact"
 )
 
 const defaultGeoRequestTimeout = 10 * time.Second
@@ -21,6 +22,7 @@ type SlotState struct {
 	Port            int                 `json:"port"`
 	Egress          string              `json:"egress"`
 	ExpectedCountry string              `json:"expected_country"`
+	State           string              `json:"state"`
 	GateOpen        bool                `json:"gate_open"`
 	BlockReason     string              `json:"block_reason,omitempty"`
 	LastCheck       time.Time           `json:"last_check,omitempty"`
@@ -30,19 +32,22 @@ type SlotState struct {
 
 // GateController runs initial and periodic country checks for all slots and controls Mihomo gates.
 type GateController struct {
-	proc        *mihomo.Process
-	probeAddr   string
-	probeSecret string
-	services    []string
-	interval    time.Duration
-	slots       []config.SlotConfig
-	logger      *EventLogger
-	logOut      io.Writer
+	proc           *mihomo.Process
+	probeAddr      string
+	probeSecret    string
+	bridgeCheckURL string
+	services       []string
+	interval       time.Duration
+	slots          []config.SlotConfig
+	logger         *EventLogger
+	logOut         io.Writer
+	redactor       *redact.Redactor
 
 	mu        sync.RWMutex
 	states    map[string]*SlotState
 	slotOrder []string
 	wg        sync.WaitGroup
+	initWG    sync.WaitGroup
 }
 
 // NewGateController constructs a GateController with all slots initialized as blocked until their first check passes.
@@ -52,6 +57,7 @@ func NewGateController(
 	cfg *config.Config,
 	logger *EventLogger,
 	logOut io.Writer,
+	redactor *redact.Redactor,
 ) *GateController {
 	states := make(map[string]*SlotState, len(cfg.Slots))
 	order := make([]string, 0, len(cfg.Slots))
@@ -61,22 +67,25 @@ func NewGateController(
 			Port:            s.Port,
 			Egress:          s.ParsedEgress.Redacted(),
 			ExpectedCountry: s.Country,
+			State:           "checking",
 			GateOpen:        false,
 			BlockReason:     "initial country check pending",
 		}
 		order = append(order, s.Name)
 	}
 	return &GateController{
-		proc:        proc,
-		probeAddr:   fmt.Sprintf("127.0.0.1:%d", probe.Port),
-		probeSecret: probe.Secret,
-		services:    slices.Clone(cfg.CountryCheck.Services),
-		interval:    cfg.CountryCheck.Interval,
-		slots:       slices.Clone(cfg.Slots),
-		logger:      logger,
-		logOut:      logOut,
-		states:      states,
-		slotOrder:   order,
+		proc:           proc,
+		probeAddr:      fmt.Sprintf("127.0.0.1:%d", probe.Port),
+		probeSecret:    probe.Secret,
+		bridgeCheckURL: cfg.BridgeCheck.URL,
+		services:       slices.Clone(cfg.CountryCheck.Services),
+		interval:       cfg.CountryCheck.Interval,
+		slots:          slices.Clone(cfg.Slots),
+		logger:         logger,
+		logOut:         logOut,
+		redactor:       redactor,
+		states:         states,
+		slotOrder:      order,
 	}
 }
 
@@ -84,10 +93,26 @@ func NewGateController(
 func (g *GateController) Start(ctx context.Context) {
 	for _, slot := range g.slots {
 		g.wg.Add(1)
+		g.initWG.Add(1)
 		go func(s config.SlotConfig) {
 			defer g.wg.Done()
 			g.runSlotLoop(ctx, s)
 		}(slot)
+	}
+}
+
+// WaitInitial waits until every slot has completed at least one country check or ctx expires.
+func (g *GateController) WaitInitial(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		g.initWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -112,6 +137,7 @@ func (g *GateController) Snapshot() []SlotState {
 
 func (g *GateController) runSlotLoop(ctx context.Context, slot config.SlotConfig) {
 	g.checkAndApply(ctx, slot)
+	g.initWG.Done()
 
 	ticker := time.NewTicker(g.interval)
 	defer ticker.Stop()
@@ -160,6 +186,7 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		}
 		g.mu.Lock()
 		st := g.states[slot.Name]
+		st.State = "open"
 		st.GateOpen = true
 		st.BlockReason = ""
 		st.LastCheck = now
@@ -196,16 +223,22 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 		}
 	}
 
+	reason := g.diagnoseFailureReason(ctx, slot, dec)
+	if g.redactor != nil {
+		reason = g.redactor.String(reason)
+	}
+
 	g.mu.Lock()
 	st := g.states[slot.Name]
+	st.State = "blocked"
 	st.GateOpen = false
-	st.BlockReason = dec.Reason
+	st.BlockReason = reason
 	st.LastCheck = now
 	st.EgressIP = dec.EgressIP
 	st.Services = slices.Clone(dec.Results)
 	g.mu.Unlock()
 
-	if !checkedBefore || prevOpen || prevReason != dec.Reason {
+	if !checkedBefore || prevOpen || prevReason != reason {
 		if err := g.logger.LogSlotEvent(SlotLogEvent{
 			Time:            now.Format(time.RFC3339Nano),
 			Event:           "slot_blocked",
@@ -213,10 +246,50 @@ func (g *GateController) checkAndApply(ctx context.Context, slot config.SlotConf
 			ExpectedCountry: slot.Country,
 			Gate:            "blocked",
 			EgressIP:        dec.EgressIP,
-			Reason:          dec.Reason,
+			Reason:          reason,
 			Services:        dec.Results,
 		}); err != nil && g.logOut != nil {
 			fmt.Fprintf(g.logOut, "warning: write proxy-bridge.log: %v\n", err)
 		}
 	}
+}
+
+func (g *GateController) diagnoseFailureReason(ctx context.Context, slot config.SlotConfig, dec geo.Decision) string {
+	if dec.Reason != "no geo service determined country" {
+		return dec.Reason
+	}
+
+	groupNow, proxies, err := g.proc.ProxyStatuses(ctx)
+	if err != nil {
+		return dec.Reason
+	}
+
+	var healthyBridge string
+	if groupNow != "" && groupNow != "REJECT" {
+		if info, ok := proxies[groupNow]; ok && info.Alive {
+			healthyBridge = groupNow
+		}
+	}
+	if healthyBridge == "" {
+		if grp, ok := proxies["bridges"]; ok {
+			for _, bName := range grp.All {
+				if bName == "REJECT" {
+					continue
+				}
+				if info, ok := proxies[bName]; ok && info.Alive {
+					healthyBridge = bName
+					break
+				}
+			}
+		}
+	}
+
+	if healthyBridge == "" {
+		return "all bridges unavailable"
+	}
+
+	if _, delayErr := g.proc.TestProxyDelay(ctx, "egress-"+slot.Name, g.bridgeCheckURL, 3*time.Second); delayErr != nil {
+		return fmt.Sprintf("egress proxy %s failed over healthy bridge %q", slot.ParsedEgress.Redacted(), healthyBridge)
+	}
+	return dec.Reason
 }

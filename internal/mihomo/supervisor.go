@@ -139,6 +139,14 @@ func (p *Process) Output() string {
 	return p.output.String()
 }
 
+// PID returns the OS process ID of the running Mihomo child process, or 0 if unavailable.
+func (p *Process) PID() int {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
 // Stop gracefully terminates proxy-bridge-mihomo and force-kills it after timeout.
 func (p *Process) Stop(timeout time.Duration) error {
 	if timeout <= 0 {
