@@ -18,6 +18,10 @@ import (
 
 const maxSubscriptionBytes = 16 << 20
 
+// UserAgent is sent on every subscription request. The "mihomo" token makes panels that pick the
+// response format from the User-Agent (e.g. Remnawave) serve Mihomo YAML.
+const UserAgent = "proxy-bridge (mihomo)"
+
 // Subscription holds the parsed proxy nodes from a Mihomo YAML subscription.
 type Subscription struct {
 	Proxies []map[string]any
@@ -33,6 +37,7 @@ func Fetch(ctx context.Context, client *http.Client, subURL string) (*Subscripti
 	if err != nil {
 		return nil, errors.New("build subscription request: invalid URL")
 	}
+	req.Header.Set("User-Agent", UserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch subscription: %w", sanitizeURLError(err))

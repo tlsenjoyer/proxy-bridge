@@ -215,3 +215,19 @@ proxies:
 		t.Fatal("selecting bridges must not mutate the cached subscription")
 	}
 }
+
+func TestFetchSendsCustomUserAgent(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("User-Agent")
+		_, _ = w.Write([]byte("proxies: []\n"))
+	}))
+	defer srv.Close()
+
+	if _, err := sub.Fetch(context.Background(), srv.Client(), srv.URL); err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	if got != "proxy-bridge (mihomo)" {
+		t.Fatalf("User-Agent = %q, want %q", got, "proxy-bridge (mihomo)")
+	}
+}
